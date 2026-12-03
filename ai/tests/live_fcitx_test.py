@@ -3,12 +3,13 @@
 usage: /usr/bin/python3 tests/live_fcitx_test.py
 
 Each scenario uses a new input context (= a new Rime session, so a fresh typing history):
-types a context and commits it with space, then types the pinyin. The candidates are read from
+types a context and commits it with space, then types the pinyin (some with a typo). The candidates are read from
 what fcitx5 hands to the GNOME panel (org.kde.impanel2.SetLookupTable), i.e. what would be on
 screen. The final pinyin is cancelled with Escape, so nothing else is committed.
 """
 
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -104,7 +105,7 @@ class InputContext:
         self.ic("DestroyIC")
 
 
-def scenario(name, context_py, expect_first):
+def scenario(name, context_py, expect_first, typed="dongliang", within=1):
     ic = InputContext()
     try:
         cur = call("/controller", "org.fcitx.Fcitx.Controller1", "CurrentInputMethod", sig="(s)").unpack()[0]
@@ -113,10 +114,11 @@ def scenario(name, context_py, expect_first):
             ic.key(ord(" "))
             pump(0.3)
         panel.latest = []
-        lat = ic.type("dongliang")
+        lat = ic.type(typed)
         time.sleep(0.3)
         cands = panel.latest
-        ok = bool(cands) and cands[0] == expect_first
+        texts = [re.sub(r" 〔[a-z]+〕$", "", c) for c in cands]  # the panel shows a correction's pinyin after it
+        ok = expect_first in texts[:within]
         print(f"{'PASS' if ok else 'FAIL'}  {name}: im={cur} committed={ic.commits} "
               f"on-screen candidates={cands[:4]}  per-key ms max={max(lat):.1f} mean={sum(lat) / len(lat):.1f}")
         return ok
@@ -129,6 +131,9 @@ try:
         scenario("量化交易 → dongliang", "lianghuajiaoyi", "动量"),
         scenario("年轻人是国家的 → dongliang", "nianqingrenshiguojiade", "栋梁"),
         scenario("no context → dongliang", "", "栋梁"),
+        scenario("typo: 今天 → wanshan (missing g), in the first two", "jintian", "晚上", typed="wanshan", within=2),
+        scenario("typo: zuohou (o for i), in the first two", "", "最后", typed="zuohou", within=2),
+        scenario("clean: 今天 → wanshang", "jintian", "晚上", typed="wanshang"),
     ]
 finally:
     panel.stop()

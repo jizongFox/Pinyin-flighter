@@ -84,10 +84,14 @@ class Scorer:
         lp = torch.log_softmax(logits[:, :-1].float(), -1).gather(-1, x[:, n:, None]).squeeze(-1)
         return (lp * mask[:, n:]).sum(-1).tolist()
 
-    def ranked(self, ctx: str, cands: list[str], ranks: list[int], beta: float) -> tuple[list[int], list[float]]:
-        """(indices of cands best first, LM scores): LM score plus a prior favouring Rime's ranking."""
+    def ranked(self, ctx: str, cands: list[str], ranks: list[int], beta: float,
+               penalties: list[float] | None = None) -> tuple[list[int], list[float]]:
+        """(indices of cands best first, LM scores).
+
+        score = LM log-prob - beta * log(1 + Rime rank) - penalty (e.g. the cost of a typo correction)."""
         lm = self.score(ctx, cands)
-        return sorted(range(len(cands)), key=lambda i: -(lm[i] - beta * math.log1p(ranks[i]))), lm
+        pen = penalties or [0.0] * len(cands)
+        return sorted(range(len(cands)), key=lambda i: -(lm[i] - beta * math.log1p(ranks[i]) - pen[i])), lm
 
     def order(self, ctx: str, cands: list[str], ranks: list[int], beta: float) -> list[int]:
         return self.ranked(ctx, cands, ranks, beta)[0]

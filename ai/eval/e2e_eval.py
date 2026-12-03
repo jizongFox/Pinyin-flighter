@@ -83,6 +83,22 @@ def main() -> None:
     changed = sum(a[0] != b[0] for a, b in zip(runs["ai"], runs["plain"]))
     print(f"ai changed the candidate order for {changed}/{len(items)} queries")
 
+    # typos (held-out half): what the filter actually shows, first and first two
+    typo = {}
+    for f in ("typo_real.jsonl", "typo_synth.jsonl"):
+        for x in (json.loads(l) for l in (DATA / f).open(encoding="utf-8")):
+            if x["id"] % 2 == 1 and x["kind"] != "two edits":
+                typo.setdefault("real typo, 1 edit" if f == "typo_real.jsonl" else "synthetic typo", []).append(x)
+    print(f"\n{'':8s}" + "".join(f"{k:>26s}" for k in typo) + "     first (first two)")
+    for name, d, s in (("plain", "rime_user", None), ("ai", "rime_ai", sock)):
+        cells = []
+        for k, v in typo.items():
+            res = run(d, [f"{x['ctx']}\t{x['py']}" for x in v], s)
+            t1 = sum(r[0][:1] == [x["target"]] for x, r in zip(v, res)) / len(v)
+            t2 = sum(x["target"] in r[0][:2] for x, r in zip(v, res)) / len(v)
+            cells.append(f"{t1:.1%} ({t2:.1%})")
+        print(f"{name:8s}" + "".join(f"{c:>26s}" for c in cells))
+
 
 if __name__ == "__main__":
     main()

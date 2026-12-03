@@ -8,3 +8,15 @@ patch:
     context_chars: 32    # 发给模型的上文字数
     timeout_ms: 80       # 超时后保持 Rime 原顺序
     idle_reset_s: 300    # 停止打字多久后清空上文
+    # 错字纠正：对输入做一处修改（漏/多/相邻键/颠倒一个字母），能切成标准音节的变体交给 Rime 查首选，
+    # 再由模型和原候选一起打分。两档（在真实打字历史上调出，见 ai/README.md）：
+    #   扣 correction_penalty 后仍排进前 correction_show 位 → 显示在第 2 位
+    #   扣 correction_penalty + correction_first_margin 后仍胜过所有原候选 → 显示在第 1 位
+    correction: true
+    correction_penalty: 8
+    correction_first_margin: 4
+    # correction_penalty_fuzzy:  # zh/z、-ng/-n 类变体单独的扣分；不设则同 correction_penalty（试过减半，误纠更多）
+    correction_min_len: 4        # 输入少于这么多字母时不纠错
+    max_corrections: 8           # 最多交给模型的纠错候选数
+    correction_budget_ms: 15     # 生成和查询变体的时间上限
+    correction_show: 2           # 纠错候选排进前几位才显示

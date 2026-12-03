@@ -1,6 +1,12 @@
--- aipinyin: reorder Rime's leading candidates with a local language model that sees the text
--- typed before (per Rime session, i.e. per window). Asks aipinyin_server over a Unix socket with a
--- hard timeout; on any problem the candidates pass through in Rime's own order.
+-- aipinyin: let a local language model that sees the text typed before (per Rime session, i.e. per
+-- window) reorder Rime's leading candidates, and offer typo corrections:
+--   * rerank: the candidates that spell the whole input in Chinese characters are reordered.
+--   * correct: one-edit variants of the input (missing / extra / neighbouring-key / swapped letter)
+--     that split into standard pinyin syllables are looked up with Rime's own translator; the best
+--     few compete with the real candidates, paying a penalty. The winner is shown only if the model
+--     ranks it high enough, marked with the corrected pinyin.
+-- Talks to aipinyin_server over a Unix socket with a hard timeout; on any problem the candidates pass
+-- through in Rime's own order.
 
 local M = {}
 
@@ -13,6 +19,97 @@ do
   else
     log.error("aipinyin: cannot load aipinyin_client: " .. tostring(mod))
   end
+end
+
+local SYLLABLES = {}
+for s in table.concat({
+  "a ai an ang ao ba bai ban bang bao bei ben beng bi bian biang biao bie bin bing bo bong bu ca ",
+  "cai can cang cao ce cei cen ceng cha chai chan chang chao che chen cheng chi chong chou chu ",
+  "chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo da dai dan dang dao de ",
+  "dei den deng di dia dian diao die din ding diu dong dou du duan dui dun duo e ei en eng er fa ",
+  "fan fang fei fen feng fiao fo fou fu ga gai gan gang gao ge gei gen geng gong gou gu gua guai ",
+  "guan guang gui gun guo ha hai han hang hao he hei hen heng hong hou hu hua huai huan huang hui ",
+  "hun huo ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun ka kai kan kang kao ke ",
+  "kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo la lai lan lang lao le lei len leng li ",
+  "lia lian liang liao lie lin ling liu lo long lou lu luan lun luo lv lve ma mai man mang mao me ",
+  "mei men meng mi mian miao mie min ming miu mo mou mu na nai nan nang nao ne nei nen neng ni nia ",
+  "nian niang niao nie nin ning niu nong nou nu nuan nun nuo nv nve o ou pa pai pan pang pao pei ",
+  "pen peng pi pian piao pie pin ping po pou pu qi qia qian qiang qiao qie qin qing qiong qiu qu ",
+  "quan que qun ran rang rao re ren reng ri rong rou ru rua ruan rui run ruo sa sai san sang sao ",
+  "se sen seng sha shai shan shang shao she shei shen sheng shi shou shu shua shuai shuan shuang ",
+  "shui shun shuo si song sou su suan sui sun suo ta tai tan tang tao te tei teng ti tian tiao tie ",
+  "ting tong tou tu tuan tui tun tuo wa wai wan wang wei wen weng wo wong wu xi xia xian xiang ",
+  "xiao xie xin xing xiong xiu xu xuan xue xun ya yan yang yao ye yi yin ying yo yong you yu yuan ",
+  "yue yun za zai zan zang zao ze zei zen zeng zha zhai zhan zhang zhao zhe zhei zhen zheng zhi ",
+  "zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo ",
+}):gmatch("%a+") do
+  SYLLABLES[s] = true
+end
+
+local NEIGHBOURS = {}  -- QWERTY keys around each key
+do
+  local rows = { "qwertyuiop", "asdfghjkl", "zxcvbnm" }
+  for r, row in ipairs(rows) do
+    for i = 1, #row do
+      local nb = {}
+      local function add(rr, j)
+        local x = rows[rr] and rows[rr]:sub(j, j) or ""
+        if x ~= "" then nb[#nb + 1] = x end
+      end
+      add(r, i - 1); add(r, i + 1)
+      add(r - 1, i); add(r - 1, i + 1)
+      add(r + 1, i - 1); add(r + 1, i)
+      NEIGHBOURS[row:sub(i, i)] = nb
+    end
+  end
+end
+
+local LETTERS = "abcdefghijklmnopqrstuvwxyz"
+
+local function splits(s)  -- can s be cut into standard syllables?
+  local ok = { [0] = true }
+  for i = 1, #s do
+    ok[i] = false
+    for j = math.max(0, i - 6), i - 1 do
+      if ok[j] and SYLLABLES[s:sub(j + 1, i)] then
+        ok[i] = true
+        break
+      end
+    end
+  end
+  return ok[#s]
+end
+
+-- One-edit variants of s that split into standard syllables. fuzzy[v] is true when the edit only
+-- adds or drops the h of zh/ch/sh or the g of -ng (sound confusions rather than slips).
+local function variants(s)
+  local out, seen, fuzzy = {}, { [s] = true }, {}
+  local function try(v, is_fuzzy)
+    if not seen[v] and #v >= 2 then
+      seen[v] = true
+      if splits(v) then
+        out[#out + 1] = v
+        fuzzy[v] = is_fuzzy or nil
+      end
+    end
+  end
+  local n = #s
+  for i = 1, n do  -- an extra letter
+    local c, prev = s:sub(i, i), s:sub(i - 1, i - 1)
+    try(s:sub(1, i - 1) .. s:sub(i + 1), (c == "h" and prev:match("^[zcs]$") ~= nil) or (c == "g" and prev == "n"))
+  end
+  for i = 1, n - 1 do try(s:sub(1, i - 1) .. s:sub(i + 1, i + 1) .. s:sub(i, i) .. s:sub(i + 2)) end  -- swapped
+  for i = 1, n do  -- a neighbouring key
+    for _, c in ipairs(NEIGHBOURS[s:sub(i, i)] or {}) do try(s:sub(1, i - 1) .. c .. s:sub(i + 1)) end
+  end
+  for i = 0, n do  -- a missing letter
+    local prev = s:sub(i, i)
+    for k = 1, #LETTERS do
+      local c = LETTERS:sub(k, k)
+      try(s:sub(1, i) .. c .. s:sub(i + 1), (c == "h" and prev:match("^[zcs]$") ~= nil) or (c == "g" and prev == "n"))
+    end
+  end
+  return out, fuzzy
 end
 
 local function han_only(s)
@@ -33,12 +130,32 @@ local function tail(s, n)  -- last n UTF-8 characters
   return s:sub(utf8.offset(s, len - n + 1))
 end
 
+local function clean(s)
+  return (s:gsub("[\t\r\n]", " "))
+end
+
 function M.init(env)
   local cfg = env.engine.schema.config
   env.k = cfg:get_int("aipinyin/candidates") or 10
   env.ctx_chars = cfg:get_int("aipinyin/context_chars") or 32
   env.timeout = cfg:get_int("aipinyin/timeout_ms") or 80
   env.idle = cfg:get_int("aipinyin/idle_reset_s") or 300
+  env.cor_min = cfg:get_int("aipinyin/correction_min_len") or 4
+  env.cor_max = cfg:get_int("aipinyin/max_corrections") or 8
+  env.cor_budget = cfg:get_int("aipinyin/correction_budget_ms") or 15
+  env.cor_show = cfg:get_int("aipinyin/correction_show") or 2
+  env.cor_first_margin = tonumber(cfg:get_string("aipinyin/correction_first_margin") or "") or 4
+  env.cor_penalty = tostring(tonumber(cfg:get_string("aipinyin/correction_penalty") or "") or 6)
+  env.cor_penalty_fuzzy = tostring(tonumber(cfg:get_string("aipinyin/correction_penalty_fuzzy") or "")
+                                   or tonumber(env.cor_penalty))
+  if cfg:get_bool("aipinyin/correction") ~= false and client then
+    local ok, tran = pcall(Component.Translator, env.engine, "", "script_translator@translator")
+    if ok and tran then
+      env.tran = tran
+    else
+      log.warning("aipinyin: typo correction off, cannot create a translator: " .. tostring(tran))
+    end
+  end
   env.socket = os.getenv("AIPINYIN_SOCKET")
       or ((os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/aipinyin.sock")
   env.history, env.last_commit = "", 0
@@ -51,8 +168,7 @@ function M.init(env)
     env.last_commit = now
     -- Tell the server what was finally committed (and from which keys), for its decision log.
     if client and client.notify then
-      pcall(client.notify, env.socket,
-            "AIPC\t" .. ctx.input:gsub("[\t\r\n]", " ") .. "\t" .. text:gsub("[\t\r\n]", " ") .. "\n", 20)
+      pcall(client.notify, env.socket, "AIPC\t" .. clean(ctx.input) .. "\t" .. clean(text) .. "\n", 20)
     end
   end)
 end
@@ -69,45 +185,111 @@ local function context_text(env)
   return env.history
 end
 
--- Returns buf reordered, or nil to keep Rime's order.
+-- The best few corrections: Rime's first candidate for each variant, by Rime's own quality.
+local function corrections(input, buf, env)
+  local have, found = {}, {}
+  for _, c in ipairs(buf) do have[c.text] = true end
+  local t0 = client.now_ms()
+  local vs, fuzzy = variants(input)
+  for _, v in ipairs(vs) do
+    if client.now_ms() - t0 > env.cor_budget then break end
+    local seg = Segment(0, #v)
+    seg.tags = Set({ "abc" })
+    local tr = env.tran:query(v, seg)
+    if tr then
+      for c in tr:iter() do
+        if c._end == #v and han_only(c.text) and not have[c.text] then
+          have[c.text] = true
+          found[#found + 1] = { text = c.text, variant = v, quality = c.quality,
+                                penalty = fuzzy[v] and env.cor_penalty_fuzzy or env.cor_penalty }
+        end
+        break
+      end
+    end
+  end
+  table.sort(found, function(a, b) return a.quality > b.quality end)
+  return { table.unpack(found, 1, math.min(#found, env.cor_max)) }
+end
+
+-- Returns buf reordered (possibly with a correction inserted), or nil to keep Rime's order.
 local function rerank(buf, env)
-  local seg = env.engine.context.composition:back()
+  local context = env.engine.context
+  local seg = context.composition:back()
   -- Only plain pinyin; leave radical lookup, symbols, numbers etc. alone.
   if not seg or not seg:has_tag("abc") then return nil end
   local slots = {}  -- positions of candidates that spell the whole input in Chinese characters
   for i, c in ipairs(buf) do
     if c.start == seg.start and c._end == seg._end and han_only(c.text) then slots[#slots + 1] = i end
   end
-  if #slots < 2 then return nil end
+  local input = context.input:sub(seg.start + 1, seg._end)
+  local cors = {}
+  if env.tran and #input >= env.cor_min and input:match("^[a-z]+$") then
+    cors = corrections(input, buf, env)
+  end
   local ctx = context_text(env)
-  if ctx == "" then return nil end
+  -- Without context the model only judges corrections; Rime's own order is kept.
+  local rerank_own = ctx ~= "" and #slots >= 2
+  if not rerank_own and #cors == 0 then return nil end
 
-  local parts = { (ctx:gsub("[\t\r\n]", " ")) }
+  local parts = { clean(input), clean(ctx) }
   for _, i in ipairs(slots) do
-    parts[#parts + 1] = tostring(i - 1)
-    parts[#parts + 1] = buf[i].text
+    parts[#parts + 1] = tostring(i - 1) .. "\t0\t\t" .. buf[i].text
+  end
+  for _, c in ipairs(cors) do
+    parts[#parts + 1] = "0\t" .. c.penalty .. "\t" .. c.variant .. "\t" .. c.text
   end
   local key = table.concat(parts, "\t")
   local reply = env.cache[key]
   if not reply then
     -- The deadline lets the server skip requests we have already given up on.
     local deadline = client.now_ms() + env.timeout
-    reply = client.request(env.socket, "AIP2\t" .. deadline .. "\t" .. key .. "\n", env.timeout)
+    reply = client.request(env.socket, "AIP3\t" .. deadline .. "\t" .. key .. "\n", env.timeout)
     if not reply or reply:sub(1, 3) == "ERR" then return nil end
     if env.cache_n >= 256 then env.cache, env.cache_n = {}, 0 end
     env.cache[key], env.cache_n = reply, env.cache_n + 1
   end
 
+  local n = #slots + #cors
+  local order_s, margin = reply:match("^([%d ]*)\t?(.*)$")
+  margin = tonumber(margin)
   local order, seen = {}, {}
-  for n in reply:gmatch("%d+") do
-    local j = tonumber(n) + 1
-    if j > #slots or seen[j] then return nil end
+  for d in (order_s or ""):gmatch("%d+") do
+    local j = tonumber(d) + 1
+    if j > n or seen[j] then return nil end
     seen[j] = true
     order[#order + 1] = j
   end
-  if #order ~= #slots then return nil end
+  if #order ~= n then return nil end
+
   local out = { table.unpack(buf) }
-  for k, j in ipairs(order) do out[slots[k]] = buf[slots[j]] end
+  if rerank_own then
+    local k = 0
+    for _, j in ipairs(order) do
+      if j <= #slots then
+        k = k + 1
+        out[slots[k]] = buf[slots[j]]
+      end
+    end
+  end
+  -- The best correction: first only if clearly ahead of Rime's best (margin), else second when it
+  -- ranks within the first `correction_show` with the (lower) showing penalty.
+  for pos, j in ipairs(order) do
+    if j > #slots then
+      local c = cors[j - #slots]
+      local at
+      if #slots == 0 then
+        at = math.min(2, #out + 1)  -- never ahead of Rime's own first (e.g. an English word)
+      elseif pos == 1 and margin and margin > env.cor_first_margin then
+        at = slots[1]
+      elseif pos <= env.cor_show then
+        at = slots[math.max(pos, 2)] or (slots[#slots] + 1)
+      end
+      if at then
+        table.insert(out, at, Candidate("aipinyin", seg.start, seg._end, c.text, "〔" .. c.variant .. "〕"))
+      end
+      break
+    end
+  end
   return out
 end
 

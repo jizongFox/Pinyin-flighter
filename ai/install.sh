@@ -44,11 +44,11 @@ install_file "$AI/rime/build/aipinyin_client.so" "$RIME_DIR/lua/aipinyin_client.
 log "重启 fcitx5，由 fcitx5-rime 重新部署"
 fcitx_restart present "$IM"
 schema="$RIME_DIR/build/rime_ice.schema.yaml"
-for _ in $(seq 1 120); do
-  grep -q 'lua_filter@\*aipinyin' "$schema" 2>/dev/null && break
-  sleep 0.5
-done
-grep -q 'lua_filter@\*aipinyin' "$schema" || die "Rime 部署后没有挂上过滤器，检查 $RIME_DIR/build"
+# 部署完成 = 方案比刚放入的配置新，且挂上了过滤器（旧的部署结果也有过滤器，不能只看这一点）
+deployed() { [[ -f $schema && ! $schema -ot $RIME_DIR/aipinyin.yaml && ! $schema -ot $RIME_DIR/rime_ice.custom.yaml ]] &&
+             grep -q 'lua_filter@\*aipinyin' "$schema"; }
+for _ in $(seq 1 240); do deployed && break; sleep 0.5; done
+deployed || die "fcitx5-rime 没有在 2 分钟内部署好过滤器，检查 $RIME_DIR/build"
 
 touch "$AI_STATE/installed"
 log "完成。服务状态：systemctl --user status $UNIT；卸载：$AI/uninstall.sh"

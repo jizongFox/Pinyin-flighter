@@ -61,11 +61,19 @@ ln -f "$CACHE/$GRAM_NAME" "$RIME_DIR/$GRAM_NAME" 2>/dev/null || install_file "$C
 install_file "$HERE/rime/default.custom.yaml" "$RIME_DIR/default.custom.yaml"
 install_file "$HERE/rime/rime_ice.custom.yaml" "$RIME_DIR/rime_ice.custom.yaml"
 
-log "预先部署 Rime（编译词库，约 10 秒）"
-rime_deployer --build "$RIME_DIR" "$SHARED_DATA_DIR" "$RIME_DIR/build" > "$STATE/deploy.log" 2>&1 ||
+# 在临时副本里试部署，检查配置无误。正在运行的 fcitx5-rime 映射着 build/ 里的词库，
+# 不能从外部改写；正式部署由它重启后自己完成（第 6 步）。
+log "检查部署（临时副本，约 10 秒）"
+tmp=$(mktemp -d "$STATE/deploy.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+tar -C "$RIME_DIR" --exclude=./build --exclude='*.userdb' --exclude=./sync --exclude="./$GRAM_NAME" -cf - . |
+  tar -C "$tmp" -xf -
+rime_deployer --build "$tmp" "$SHARED_DATA_DIR" "$tmp/build" > "$STATE/deploy.log" 2>&1 ||
   die "Rime 部署失败，详见 $STATE/deploy.log"
-[[ -f $RIME_DIR/build/rime_ice.schema.yaml && -f $RIME_DIR/build/rime_ice.table.bin ]] ||
+[[ -f $tmp/build/rime_ice.schema.yaml && -f $tmp/build/rime_ice.table.bin ]] ||
   die "Rime 部署后缺少编译产物，详见 $STATE/deploy.log"
+rm -rf "$tmp"
+trap - EXIT
 
 # 5. 安装 fcitx5 的 Rime 插件
 if pkg_installed; then
@@ -75,12 +83,23 @@ else
   run_apt install -y "$PKG"
 fi
 
-# 6. 让 fcitx5 加载 Rime，并把它加到输入法列表（排在英文键盘之后，成为默认中文输入法）
-if ! fcitx_has_im "$IM"; then
+# 6. 部署并让 fcitx5 用上 Rime
+if fcitx_group_has_im "$IM"; then
+  # 已在使用：重启 fcitx5，由 fcitx5-rime 在新进程里部署刚放入的配置
+  log "重启 fcitx5，由 fcitx5-rime 部署新配置"
+  fcitx_restart present "$IM"
+  schema="$RIME_DIR/build/rime_ice.schema.yaml"
+  deployed() { [[ -f $schema && ! $schema -ot $RIME_DIR/rime_ice.custom.yaml && ! $schema -ot $RIME_DIR/default.custom.yaml ]]; }
+  for _ in $(seq 1 240); do deployed && break; sleep 0.5; done
+  deployed || die "fcitx5-rime 没有在 2 分钟内完成部署，检查 $RIME_DIR/build"
+else
+  # 首次安装：还没有进程在用这个目录，直接部署；再加载 Rime 并加入输入法列表
+  # （排在英文键盘之后，成为默认中文输入法）
+  log "部署 Rime"
+  rime_deployer --build "$RIME_DIR" "$SHARED_DATA_DIR" "$RIME_DIR/build" >> "$STATE/deploy.log" 2>&1 ||
+    die "Rime 部署失败，详见 $STATE/deploy.log"
   log "重启 fcitx5 以加载 Rime"
   fcitx_restart present "$IM"
-fi
-if ! fcitx_group_has_im "$IM"; then
   log "把 Rime 加入输入法列表（原“拼音”保留）"
   fcitx_edit_group add "$IM"
 fi

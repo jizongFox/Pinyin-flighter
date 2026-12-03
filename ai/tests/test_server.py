@@ -87,22 +87,41 @@ def main() -> None:
         check("AIP2 before deadline answered", send(sock, f"AIP2\t{now + 5000:.0f}\t我在研究量化交易的\t0\t栋梁\t1\t动量") == "1 0")
         check("AIP2 past deadline skipped", send(sock, f"AIP2\t{now - 1:.0f}\t另一段上文\t0\t栋梁\t1\t动量") == "ERR late")
         check("AIP2 bad deadline rejected", send(sock, "AIP2\tsoon\tctx\t0\t栋梁\t1\t动量") == "ERR bad deadline")
+        dl = time.monotonic() * 1000 + 5000
+        check("AIP3 answered", send(sock, f"AIP3\t{dl:.0f}\tdongliang\t我在研究量化交易的\t0\t0\t\t栋梁\t1\t0\t\t动量") == "1 0")
+        check("AIP3 penalty pushes a candidate down",
+              send(sock, f"AIP3\t{dl:.0f}\tdongliang\t我在研究量化交易的\t0\t0\t\t栋梁\t1\t100\tdongliang\t动量")
+              .partition("\t")[0] == "0 1")
+        check("AIP3 wrong field count rejected",
+              send(sock, f"AIP3\t{dl:.0f}\tdongliang\t上文\t0\t0\t栋梁\t1\t0\t\t动量") == "ERR bad request")
+        r = send(sock, f"AIP3\t{dl:.0f}\tzuohou\t我们讨论到\t0\t0\t\t左后\t0\t4\tzuihou\t最后")
+        order, _, margin = r.partition("\t")
+        check("AIP3 correction can win with context, margin reported", order == "1 0" and float(margin) > 0, r)
+        r = send(sock, f"AIP3\t{dl:.0f}\tzuihou\t我们讨论到\t0\t0\t\t最后\t1\t0\t\t之后\t0\t8\tzuohou\t左后")
+        order, _, margin = r.partition("\t")
+        check("AIP3 clean input: correction behind, negative margin", order.startswith("0") and float(margin) < 0, r)
 
         # decision log
         check("log dir is private (0700)", wait_for(lambda: (log_dir / "decisions.jsonl").exists(), 10)
               and oct(log_dir.stat().st_mode & 0o777) == "0o700")
         check("log file is private (0600)", oct((log_dir / "decisions.jsonl").stat().st_mode & 0o777) == "0o600")
-        d = None
-        wait_for(lambda: find(log_dir, lambda r: r["event"] == "decision" and r["ctx"] == "我在研究量化交易的"), 10)
-        d = find(log_dir, lambda r: r["event"] == "decision" and r["ctx"] == "我在研究量化交易的")
+        is_aip12 = lambda r: r["event"] == "decision" and r["ctx"] == "我在研究量化交易的" and r["input"] == ""
+        wait_for(lambda: find(log_dir, is_aip12), 10)
+        d = find(log_dir, is_aip12)
         check("decision logged with all fields", d is not None and d["order"] == [1, 0] and d["changed"]
               and [c["text"] for c in d["cands"]] == ["栋梁", "动量"] and d["cands"][1]["lm"] is not None
               and {"time", "ms", "slack_ms", "used", "cache"} <= d.keys(), json.dumps(d, ensure_ascii=False)[:120])
+        send(sock, "AIP1\t我在研究量化交易的\t0\t栋梁\t1\t动量")  # the latest decision offering 动量
         send(sock, "AIPC\tdongliang\t动量", reply=False)
         wait_for(lambda: find(log_dir, lambda r: r["event"] == "commit"), 10)
         c = find(log_dir, lambda r: r["event"] == "commit")
         check("commit attributed to the decision", c is not None and c["text"] == "动量" and c["keys"] == "dongliang"
               and c["decision"]["ai_first"] and not c["decision"]["rime_first"], json.dumps(c, ensure_ascii=False))
+        wait_for(lambda: find(log_dir, lambda r: r["event"] == "decision" and r.get("input") == "zuohou"), 10)
+        d = find(log_dir, lambda r: r["event"] == "decision" and r.get("input") == "zuohou")
+        check("AIP3 decision logs input, penalty and note", d is not None
+              and [(c["text"], c["penalty"], c["note"]) for c in d["cands"]] == [("左后", 0.0, ""), ("最后", 4.0, "zuihou")],
+              json.dumps(d, ensure_ascii=False)[:160] if d else "")
         check("late request logged as skipped",
               find(log_dir, lambda r: r["event"] == "skipped" and r["reason"] == "late") is not None)
 

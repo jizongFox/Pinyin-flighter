@@ -20,13 +20,12 @@ rm -f "$RIME_DIR/aipinyin.yaml" "$RIME_DIR/lua/aipinyin.lua" "$RIME_DIR/lua/aipi
 
 if fcitx_running && fcitx_has_im "$IM"; then
   log "重启 fcitx5，由 fcitx5-rime 重新部署"
+  touch "$RIME_DIR/rime_ice.custom.yaml"  # 让 fcitx5-rime 一定重新部署
   fcitx_restart present "$IM"
   schema="$RIME_DIR/build/rime_ice.schema.yaml"
-  for _ in $(seq 1 120); do
-    grep -q 'lua_filter@\*aipinyin' "$schema" 2>/dev/null || break
-    sleep 0.5
-  done
-  ! grep -q 'lua_filter@\*aipinyin' "$schema" 2>/dev/null || warn "部署结果里仍有过滤器，请在顶栏菜单里点“重新部署”"
+  removed() { [[ -f $schema && ! $schema -ot $RIME_DIR/rime_ice.custom.yaml ]] && ! grep -q 'lua_filter@\*aipinyin' "$schema"; }
+  for _ in $(seq 1 240); do removed && break; sleep 0.5; done
+  removed || warn "部署结果里仍有过滤器，请在顶栏菜单里点“重新部署”"
 fi
 
 if [[ ${1:-} == --purge ]]; then

@@ -1,12 +1,16 @@
 """aipinyin daemon: reorders Rime candidates with a local LM that sees the preceding text.
 
 Protocol (one message per connection, UTF-8, tab-separated, newline-terminated):
-  rerank : AIP2 \t <deadline_ms> \t <context> \t <rank_1> \t <cand_1> \t <rank_2> \t <cand_2> ...
-           AIP1 \t <context> \t ...          (same without a deadline; health checks and tests)
-     reply: indices into the candidate list, best first, space-separated, e.g. "1 0 2"
-            or "ERR <reason>"
+  rerank : AIP3 \t <deadline_ms> \t <input> \t <context> \t {<rank> \t <penalty> \t <note> \t <cand>} ...
+           AIP2 \t <deadline_ms> \t <context> \t {<rank> \t <cand>} ...
+           AIP1 \t <context> \t {<rank> \t <cand>} ...      (no deadline; health checks and tests)
+     reply: indices into the candidate list, best first, space-separated, e.g. "1 0 2"; for AIP3 with
+            both kinds of candidate, followed by \t <margin>: best correction's score minus best
+            own candidate's score (penalties applied); or "ERR <reason>"
   commit : AIPC \t <keys typed> \t <committed text>      (no reply; for the decision log)
-rank_i is the candidate's position in Rime's list (0 = Rime's first choice).
+rank is the candidate's position in Rime's list (0 = Rime's first choice). penalty is subtracted from
+the score (a typo correction pays one); note says where a candidate came from (the corrected pinyin
+for a correction, empty otherwise); input is what was typed. All three only feed scoring and the log.
 deadline_ms is CLOCK_MONOTONIC in ms; a request read after its deadline is skipped ("ERR late"),
 so requests the client has already given up on never delay newer ones.
 
@@ -20,6 +24,7 @@ import argparse
 import asyncio
 import gc
 import json
+import math
 import os
 import signal
 import sys
@@ -36,6 +41,12 @@ from scorer import Scorer  # noqa: E402
 
 AI = Path(__file__).resolve().parent.parent
 MATCH_WINDOW_S = 30  # a commit is attributed to a decision made at most this long before
+
+
+def rime_first_of(ranks: list[int], notes: list[str]) -> int:
+    """Index of Rime's own first choice: the best-ranked candidate that is not a correction."""
+    own = [i for i in range(len(ranks)) if not notes[i]] or list(range(len(ranks)))
+    return min(own, key=lambda i: ranks[i])
 
 
 def setup_logging(log_dir: Path, rotation: str = "20 MB", retention: str = "14 days") -> None:
@@ -104,34 +115,60 @@ class Service:
 
     # --- requests ------------------------------------------------------------------------
 
-    def answer(self, line: str) -> str:
-        self.last_used = time.monotonic()
+    @staticmethod
+    def parse(line: str):
+        """-> (deadline or None, input, context, [(rank, penalty, note, cand)]) or an "ERR ..." string."""
         f = line.rstrip("\n").split("\t")
-        deadline = None
-        if f[0] == "AIP2" and len(f) > 1:
+        head, deadline, inp = f[0], None, ""
+        if head in ("AIP2", "AIP3"):
+            if len(f) < 2:
+                return "ERR bad request"
             try:
                 deadline = float(f[1])
             except ValueError:
                 return "ERR bad deadline"
-            f = ["AIP1"] + f[2:]
-        if len(f) < 4 or f[0] != "AIP1" or len(f) % 2:
+            f = f[2:]
+            if head == "AIP3":
+                if not f:
+                    return "ERR bad request"
+                inp, f = f[0], f[1:]
+        elif head == "AIP1":
+            f = f[1:]
+        else:
             return "ERR bad request"
-        ctx = f[1][-self.ctx_chars:]
+        width = 4 if head == "AIP3" else 2
+        if len(f) < 1 + width or (len(f) - 1) % width:
+            return "ERR bad request"
+        ctx, rest = f[0], f[1:]
         try:
-            ranks = [int(r) for r in f[2::2]]
+            if width == 2:
+                entries = [(int(rest[i]), 0.0, "", rest[i + 1]) for i in range(0, len(rest), 2)]
+            else:
+                entries = [(int(rest[i]), float(rest[i + 1]), rest[i + 2], rest[i + 3]) for i in range(0, len(rest), 4)]
         except ValueError:
             return "ERR bad rank"
-        cands = f[3::2]
+        return deadline, inp, ctx, entries
+
+    def answer(self, line: str) -> str:
+        self.last_used = time.monotonic()
+        parsed = self.parse(line)
+        if isinstance(parsed, str):
+            return parsed
+        deadline, inp, ctx, entries = parsed
+        ctx = ctx[-self.ctx_chars:]
+        ranks = [e[0] for e in entries]
+        penalties = [e[1] for e in entries]
+        cands = [e[3] for e in entries]
 
         if deadline is not None and time.monotonic() * 1000 > deadline:
             self.late += 1
             self.record("skipped", reason="late", late_by_ms=round(time.monotonic() * 1000 - deadline, 1),
-                        ctx=self.text(ctx), cands=[self.text(c) for c in cands])
+                        input=self.text(inp), ctx=self.text(ctx), cands=[self.text(c) for c in cands])
             if self.late % 50 == 1:
                 logger.info("skipped {} late requests so far", self.late)
             return "ERR late"
 
-        key = "\t".join([ctx] + f[2:])
+        key = "\t".join([ctx] + [f"{r}\t{p}\t{c}" for r, p, _, c in entries])
         cached = key in self.cache
         if cached:
             self.cache.move_to_end(key)
@@ -141,13 +178,18 @@ class Service:
         else:
             if self.scorer is None:
                 self.ensure_loaded()
-                self.record("skipped", reason="model loading", ctx=self.text(ctx),
+                self.record("skipped", reason="model loading", input=self.text(inp), ctx=self.text(ctx),
                             cands=[self.text(c) for c in cands])
                 return "ERR loading"
             t = time.perf_counter()
             warm = ctx in self.scorer.prefixes
-            order, lm = self.scorer.ranked(ctx, cands, ranks, self.beta)
+            order, lm = self.scorer.ranked(ctx, cands, ranks, self.beta, penalties)
             reply = " ".join(map(str, order))
+            own = [i for i, e in enumerate(entries) if not e[2]]
+            cor = [i for i, e in enumerate(entries) if e[2]]
+            if own and cor:  # how far the best correction is ahead of (or behind) Rime's best
+                s = [lm[i] - self.beta * math.log1p(ranks[i]) - penalties[i] for i in range(len(entries))]
+                reply += f"\t{max(s[i] for i in cor) - max(s[i] for i in own):.2f}"
             ms = (time.perf_counter() - t) * 1000
             self.ms += ms
             self.n += 1
@@ -161,17 +203,20 @@ class Service:
                 logger.info("requests scored={} cache_hits={} late={} missed={} avg={:.1f}ms",
                             self.n, self.hits, self.late, self.missed, self.ms / self.n)
 
-        order = [int(i) for i in reply.split()]
+        order = [int(i) for i in reply.split("\t")[0].split()]
         slack = None if deadline is None else round(deadline - time.monotonic() * 1000, 1)
         if slack is not None and slack < 0:
             self.missed += 1  # answered, but the client had already given up and kept Rime's order
-        rime_first = min(range(len(ranks)), key=lambda i: ranks[i])
-        self.recent.append({"t": time.monotonic(), "cands": cands, "ranks": ranks, "order": order,
-                            "used": slack is None or slack >= 0})
-        self.record("decision", ctx=self.text(ctx),
-                    cands=[{"text": self.text(c), "rime_rank": r, "lm": None if lm is None else round(lm[i], 2)}
-                           for i, (c, r) in enumerate(zip(cands, ranks))],
+        notes = [e[2] for e in entries]
+        rime_first = rime_first_of(ranks, notes)
+        self.recent.append({"t": time.monotonic(), "cands": cands, "ranks": ranks, "notes": notes,
+                            "order": order, "used": slack is None or slack >= 0})
+        self.record("decision", input=self.text(inp), ctx=self.text(ctx),
+                    cands=[{"text": self.text(c), "rime_rank": r, "penalty": p, "note": self.text(n),
+                            "lm": None if lm is None else round(lm[i], 2)}
+                           for i, (r, p, n, c) in enumerate(entries)],
                     order=order, changed=order[0] != rime_first, cache=cached, ms=round(ms, 1),
+                    margin=float(reply.split("\t")[1]) if "\t" in reply else None,
                     slack_ms=slack, used=slack is None or slack >= 0)
         return reply
 
@@ -188,10 +233,11 @@ class Service:
                 break
             if d["used"] and text in d["cands"]:
                 i = d["cands"].index(text)
-                rime_first = min(range(len(d["ranks"])), key=lambda j: d["ranks"][j])
+                rime_first = rime_first_of(d["ranks"], d["notes"])
                 match = {"ai_pos": d["order"].index(i), "rime_rank": d["ranks"][i],
                          "ai_first": d["order"][0] == i, "rime_first": i == rime_first,
-                         "changed": d["order"][0] != rime_first, "age_ms": round((now - d["t"]) * 1000)}
+                         "changed": d["order"][0] != rime_first, "correction": self.text(d["notes"][i]) or None,
+                         "age_ms": round((now - d["t"]) * 1000)}
                 break
         c = self.commits
         if match:
