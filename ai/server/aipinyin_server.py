@@ -1,12 +1,19 @@
 """aipinyin daemon: reorders Rime candidates with a local LM that sees the preceding text.
 
 Protocol (one message per connection, UTF-8, tab-separated, newline-terminated):
-  rerank : AIP3 \t <deadline_ms> \t <input> \t <context> \t {<rank> \t <penalty> \t <note> \t <cand>} ...
+  rerank : AIP4 \t <deadline_ms> \t <input> \t <gen penalty> \t <gen max> \t <context> \t {<rank> \t <penalty> \t <note> \t <cand>} ...
+           AIP3 \t <deadline_ms> \t <input> \t <context> \t {<rank> \t <penalty> \t <note> \t <cand>} ...
            AIP2 \t <deadline_ms> \t <context> \t {<rank> \t <cand>} ...
            AIP1 \t <context> \t {<rank> \t <cand>} ...      (no deadline; health checks and tests)
      reply: indices into the candidate list, best first, space-separated, e.g. "1 0 2"; for AIP3 with
             both kinds of candidate, followed by \t <margin>: best correction's score minus best
-            own candidate's score (penalties applied); or "ERR <reason>"
+            own candidate's score (penalties applied); or "ERR <reason>".
+            AIP4 also generates text for the input with the LM (generator.py) in the time left before
+            the deadline. The best <gen max> generated texts Rime did not offer are scored like Rime's
+            own candidates (as if ranked 10th, minus <gen penalty>) and sorted together with them.
+            The reply always has three fields: <order> \t <margin or empty> \t <gen>, gen = space-
+            separated "<position>:<text>", position counted in that joint list of Rime's own
+            candidates and the generated ones (0 = first); or "late" (no time to generate); or empty
   commit : AIPC \t <keys typed> \t <committed text>      (no reply; for the decision log)
 rank is the candidate's position in Rime's list (0 = Rime's first choice). penalty is subtracted from
 the score (a typo correction pays one); note says where a candidate came from (the corrected pinyin
@@ -37,10 +44,14 @@ import torch
 from loguru import logger
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from generator import Generator  # noqa: E402
 from scorer import Scorer  # noqa: E402
 
 AI = Path(__file__).resolve().parent.parent
 MATCH_WINDOW_S = 30  # a commit is attributed to a decision made at most this long before
+GEN_RANK = 10         # generated candidates are scored as if Rime had ranked them here (as in eval)
+GEN_RESERVE_S = 0.035  # time left after generating (a step may overrun ~10 ms), for scoring and replying
+GEN_MIN_S = 0.01      # do not start generating with less time than this
 
 
 def rime_first_of(ranks: list[int], notes: list[str]) -> int:
@@ -117,10 +128,11 @@ class Service:
 
     @staticmethod
     def parse(line: str):
-        """-> (deadline or None, input, context, [(rank, penalty, note, cand)]) or an "ERR ..." string."""
+        """-> (deadline or None, input, context, [(rank, penalty, note, cand)], (g1, g2) or None)
+        or an "ERR ..." string."""
         f = line.rstrip("\n").split("\t")
-        head, deadline, inp = f[0], None, ""
-        if head in ("AIP2", "AIP3"):
+        head, deadline, inp, gen = f[0], None, "", None
+        if head in ("AIP2", "AIP3", "AIP4"):
             if len(f) < 2:
                 return "ERR bad request"
             try:
@@ -128,15 +140,23 @@ class Service:
             except ValueError:
                 return "ERR bad deadline"
             f = f[2:]
-            if head == "AIP3":
+            if head in ("AIP3", "AIP4"):
                 if not f:
                     return "ERR bad request"
                 inp, f = f[0], f[1:]
+            if head == "AIP4":
+                if len(f) < 2:
+                    return "ERR bad request"
+                try:
+                    gen = (float(f[0]), int(f[1]))
+                except ValueError:
+                    return "ERR bad penalty"
+                f = f[2:]
         elif head == "AIP1":
             f = f[1:]
         else:
             return "ERR bad request"
-        width = 4 if head == "AIP3" else 2
+        width = 4 if head in ("AIP3", "AIP4") else 2
         if len(f) < 1 + width or (len(f) - 1) % width:
             return "ERR bad request"
         ctx, rest = f[0], f[1:]
@@ -147,14 +167,14 @@ class Service:
                 entries = [(int(rest[i]), float(rest[i + 1]), rest[i + 2], rest[i + 3]) for i in range(0, len(rest), 4)]
         except ValueError:
             return "ERR bad rank"
-        return deadline, inp, ctx, entries
+        return deadline, inp, ctx, entries, gen
 
     def answer(self, line: str) -> str:
         self.last_used = time.monotonic()
         parsed = self.parse(line)
         if isinstance(parsed, str):
             return parsed
-        deadline, inp, ctx, entries = parsed
+        deadline, inp, ctx, entries, gen = parsed
         ctx = ctx[-self.ctx_chars:]
         ranks = [e[0] for e in entries]
         penalties = [e[1] for e in entries]
@@ -168,8 +188,10 @@ class Service:
                 logger.info("skipped {} late requests so far", self.late)
             return "ERR late"
 
-        key = "\t".join([ctx] + [f"{r}\t{p}\t{c}" for r, p, _, c in entries])
+        key = "\t".join(([f"G{gen[0]:g},{gen[1]:g}", inp] if gen else []) + [ctx]
+                        + [f"{r}\t{p}\t{c}" for r, p, _, c in entries])
         cached = key in self.cache
+        gen_log = None
         if cached:
             self.cache.move_to_end(key)
             self.hits += 1
@@ -183,42 +205,86 @@ class Service:
                 return "ERR loading"
             t = time.perf_counter()
             warm = ctx in self.scorer.prefixes
-            order, lm = self.scorer.ranked(ctx, cands, ranks, self.beta, penalties)
+            extra, gen_status, gen_ms = [], "", 0.0
+            if gen:
+                extra, gen_status, gen_ms = self.generated(inp, ctx, cands, deadline)
+            # Generated candidates are scored with the others, as if Rime had ranked them 10th.
+            order, lm = self.scorer.ranked(ctx, cands + extra, ranks + [GEN_RANK] * len(extra), self.beta,
+                                           penalties + [0.0] * len(extra))
+            order = [i for i in order if i < len(cands)]
             reply = " ".join(map(str, order))
             own = [i for i, e in enumerate(entries) if not e[2]]
             cor = [i for i, e in enumerate(entries) if e[2]]
-            if own and cor:  # how far the best correction is ahead of (or behind) Rime's best
-                s = [lm[i] - self.beta * math.log1p(ranks[i]) - penalties[i] for i in range(len(entries))]
-                reply += f"\t{max(s[i] for i in cor) - max(s[i] for i in own):.2f}"
+            s = [lm[i] - self.beta * math.log1p(ranks[i]) - penalties[i] for i in range(len(entries))]
+            margin = f"{max(s[i] for i in cor) - max(s[i] for i in own):.2f}" if own and cor else ""
+            if gen:
+                if extra:  # the best few generated ones, sorted together with Rime's own candidates
+                    penalty, most = gen
+                    best = sorted(range(len(cands), len(cands) + len(extra)), key=lambda i: -lm[i])[:most]
+                    joint = sorted([(s[i], 1, i) for i in own]
+                                   + [(lm[i] - self.beta * math.log1p(GEN_RANK) - penalty, 0, i) for i in best],
+                                   reverse=True)  # on a tie Rime's own goes first
+                    shown = [(p, extra[i - len(cands)]) for p, (_, is_own, i) in enumerate(joint) if not is_own]
+                    gen_status = " ".join(f"{p}:{t}" for p, t in shown)
+                    gen_log = {"cands": [self.text(c) for c in extra], "lm": [round(x, 2) for x in lm[len(cands):]],
+                               "shown": [p for p, _ in shown], "ms": round(gen_ms, 1)}
+                else:
+                    gen_log = {"status": gen_status or "nothing new", "ms": round(gen_ms, 1)}
+                reply += f"\t{margin}\t{gen_status}"
+            elif margin:
+                reply += f"\t{margin}"
+            lm = lm[:len(cands)]
             ms = (time.perf_counter() - t) * 1000
             self.ms += ms
             self.n += 1
-            if ms > 50:
-                logger.info("slow request {:.0f}ms: {} candidates, {} context chars, context {}",
-                            ms, len(cands), len(ctx), "cached" if warm else "new")
-            self.cache[key] = (reply, lm)
-            if len(self.cache) > self.cache_size:
-                self.cache.popitem(last=False)
+            if ms - gen_ms > 50:  # generation has its own time limit
+                logger.info("slow request {:.0f}ms ({:.0f}ms generating): {} candidates, {} context chars, context {}",
+                            ms, gen_ms, len(cands), len(ctx), "cached" if warm else "new")
+            if not reply.endswith("\tlate"):  # out of time this once; may make it next time
+                self.cache[key] = (reply, lm)
+                if len(self.cache) > self.cache_size:
+                    self.cache.popitem(last=False)
             if self.n % 500 == 0:
                 logger.info("requests scored={} cache_hits={} late={} missed={} avg={:.1f}ms",
                             self.n, self.hits, self.late, self.missed, self.ms / self.n)
 
-        order = [int(i) for i in reply.split("\t")[0].split()]
+        fields = reply.split("\t")
+        order = [int(i) for i in fields[0].split()]
+        gens = {} if len(fields) < 3 or fields[2] == "late" else \
+            {t: int(p) for p, _, t in (g.partition(":") for g in fields[2].split())}
         slack = None if deadline is None else round(deadline - time.monotonic() * 1000, 1)
         if slack is not None and slack < 0:
             self.missed += 1  # answered, but the client had already given up and kept Rime's order
         notes = [e[2] for e in entries]
         rime_first = rime_first_of(ranks, notes)
         self.recent.append({"t": time.monotonic(), "cands": cands, "ranks": ranks, "notes": notes,
-                            "order": order, "used": slack is None or slack >= 0})
+                            "order": order, "used": slack is None or slack >= 0, "gens": gens})
         self.record("decision", input=self.text(inp), ctx=self.text(ctx),
                     cands=[{"text": self.text(c), "rime_rank": r, "penalty": p, "note": self.text(n),
                             "lm": None if lm is None else round(lm[i], 2)}
                            for i, (r, p, n, c) in enumerate(entries)],
-                    order=order, changed=order[0] != rime_first, cache=cached, ms=round(ms, 1),
-                    margin=float(reply.split("\t")[1]) if "\t" in reply else None,
+                    order=order, changed=order[0] != rime_first or 0 in gens.values(), cache=cached,
+                    ms=round(ms, 1), margin=float(fields[1]) if len(fields) > 1 and fields[1] else None,
+                    **({"generated": gen_log} if gen_log else {}),
                     slack_ms=slack, used=slack is None or slack >= 0)
         return reply
+
+    def generated(self, inp: str, ctx: str, cands: list[str], deadline: float | None) -> tuple[list[str], str, float]:
+        """(generated texts Rime did not offer, "late" if out of time else "", ms spent)."""
+        s = inp.replace("'", "")
+        gen = getattr(self.scorer, "generator", None)
+        if gen is None or not s.isascii() or not s.isalpha() or not s.islower():
+            return [], "", 0.0
+        until = None if deadline is None else deadline / 1000 - GEN_RESERVE_S
+        if until is not None and until - time.monotonic() < GEN_MIN_S:
+            return [], "late", 0.0
+        t = time.perf_counter()
+        out = gen.generate(ctx, s, k=8, until=until)
+        ms = (time.perf_counter() - t) * 1000
+        if out is None:
+            return [], "late", ms
+        have = set(cands)
+        return [g for g, _ in out if g not in have], "", ms
 
     def commit(self, line: str) -> None:
         """Attribute a committed text to the latest decision that offered it."""
@@ -231,13 +297,22 @@ class Service:
         for d in reversed(self.recent):
             if now - d["t"] > MATCH_WINDOW_S:
                 break
-            if d["used"] and text in d["cands"]:
-                i = d["cands"].index(text)
+            if d["used"] and (text in d["cands"] or text in d["gens"]):
                 rime_first = rime_first_of(d["ranks"], d["notes"])
-                match = {"ai_pos": d["order"].index(i), "rime_rank": d["ranks"][i],
-                         "ai_first": d["order"][0] == i, "rime_first": i == rime_first,
-                         "changed": d["order"][0] != rime_first, "correction": self.text(d["notes"][i]) or None,
-                         "age_ms": round((now - d["t"]) * 1000)}
+                if text in d["cands"]:
+                    i = d["cands"].index(text)
+                    taken = set(d["gens"].values())  # positions of generated candidates in the joint list
+                    free = [p for p in range(len(d["order"]) + len(taken)) if p not in taken]
+                    pos = free[d["order"].index(i)]
+                    match = {"ai_pos": pos, "rime_rank": d["ranks"][i],
+                             "ai_first": pos == 0, "rime_first": i == rime_first,
+                             "correction": self.text(d["notes"][i]) or None}
+                else:
+                    pos = d["gens"][text]
+                    match = {"ai_pos": pos, "rime_rank": None, "ai_first": pos == 0,
+                             "rime_first": False, "generated": True}
+                match.update(changed=d["order"][0] != rime_first or 0 in d["gens"].values(),
+                             age_ms=round((now - d["t"]) * 1000))
                 break
         c = self.commits
         if match:
@@ -284,6 +359,10 @@ def warm_up(scorer: Scorer, beta: float) -> None:
                 scorer.prefixes.clear()  # both the new-context and the cached-context paths
                 scorer.order(ctx, cands[:n], list(range(n)), beta)
                 scorer.order(ctx, cands[:n][::-1], list(range(n)), beta)
+        gen = getattr(scorer, "generator", None)
+        for s in ("nihao", "shijian", "jintiantianqihenhao", "zhegefanganhaikeyidanshixuyaozaitaolunyixia") if gen else ():
+            scorer.prefixes.clear()
+            gen.generate(ctx, s)
     scorer.prefixes.clear()
 
 
@@ -294,6 +373,7 @@ async def serve(args: argparse.Namespace) -> None:
     def load() -> Scorer:
         t = time.perf_counter()
         scorer = Scorer(args.model, device)
+        scorer.generator = Generator(scorer)  # for AIP4
         warm_up(scorer, args.beta)
         logger.info("model {} on {} loaded in {:.1f}s", Path(args.model).name, device, time.perf_counter() - t)
         return scorer

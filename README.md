@@ -20,7 +20,7 @@ fcitx5 框架（不动）
 
 ## 可选：AI 重排层（ai/）
 
-在 Rime 之上用本机小语言模型结合上文重排候选、纠正打错一个字母的拼音，不需要 root、不联网。原理、评估结果和测试见 [ai/README.md](ai/README.md)。
+在 Rime 之上用本机小语言模型结合上文重排候选、纠正打错一个字母的拼音、按拼音直接生成候选（试用，标〔AI〕），不需要 root、不联网。原理、评估结果和测试见 [ai/README.md](ai/README.md)。
 
 ```bash
 ai/install.sh     # 安装（需要先装好本层）

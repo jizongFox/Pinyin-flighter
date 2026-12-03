@@ -5,6 +5,9 @@
 --     that split into standard pinyin syllables are looked up with Rime's own translator; the best
 --     few compete with the real candidates, paying a penalty. The winner is shown only if the model
 --     ranks it high enough, marked with the corrected pinyin.
+--   * generate (optional): the server also writes text for the input itself, in the time left before
+--     the deadline; the best few are sorted together with Rime's candidates by the same score,
+--     marked 〔AI〕.
 -- Talks to aipinyin_server over a Unix socket with a hard timeout; on any problem the candidates pass
 -- through in Rime's own order.
 
@@ -148,6 +151,10 @@ function M.init(env)
   env.cor_penalty = tostring(tonumber(cfg:get_string("aipinyin/correction_penalty") or "") or 6)
   env.cor_penalty_fuzzy = tostring(tonumber(cfg:get_string("aipinyin/correction_penalty_fuzzy") or "")
                                    or tonumber(env.cor_penalty))
+  env.gen = cfg:get_bool("aipinyin/generate") == true
+  env.gen_min = cfg:get_int("aipinyin/generate_min_len") or 4
+  env.gen_penalty = tostring(tonumber(cfg:get_string("aipinyin/generate_penalty") or "") or 2)
+  env.gen_max = tostring(cfg:get_int("aipinyin/generate_max") or 2)
   if cfg:get_bool("aipinyin/correction") ~= false and client then
     local ok, tran = pcall(Component.Translator, env.engine, "", "script_translator@translator")
     if ok and tran then
@@ -227,11 +234,13 @@ local function rerank(buf, env)
     cors = corrections(input, buf, env)
   end
   local ctx = context_text(env)
-  -- Without context the model only judges corrections; Rime's own order is kept.
+  -- Without context the model only judges corrections and generated text; Rime's own order is kept.
   local rerank_own = ctx ~= "" and #slots >= 2
-  if not rerank_own and #cors == 0 then return nil end
+  local gen = env.gen and #input >= env.gen_min and input:match("^[a-z']+$") ~= nil and #slots + #cors >= 1
+  if not rerank_own and #cors == 0 and not gen then return nil end
 
-  local parts = { clean(input), clean(ctx) }
+  local head = gen and "AIP4" or "AIP3"
+  local parts = gen and { clean(input), env.gen_penalty, env.gen_max, clean(ctx) } or { clean(input), clean(ctx) }
   for _, i in ipairs(slots) do
     parts[#parts + 1] = tostring(i - 1) .. "\t0\t\t" .. buf[i].text
   end
@@ -243,14 +252,16 @@ local function rerank(buf, env)
   if not reply then
     -- The deadline lets the server skip requests we have already given up on.
     local deadline = client.now_ms() + env.timeout
-    reply = client.request(env.socket, "AIP3\t" .. deadline .. "\t" .. key .. "\n", env.timeout)
+    reply = client.request(env.socket, head .. "\t" .. deadline .. "\t" .. key .. "\n", env.timeout)
     if not reply or reply:sub(1, 3) == "ERR" then return nil end
-    if env.cache_n >= 256 then env.cache, env.cache_n = {}, 0 end
-    env.cache[key], env.cache_n = reply, env.cache_n + 1
+    if not reply:match("\tlate$") then  -- generation ran out of time: ask again next time
+      if env.cache_n >= 256 then env.cache, env.cache_n = {}, 0 end
+      env.cache[key], env.cache_n = reply, env.cache_n + 1
+    end
   end
 
   local n = #slots + #cors
-  local order_s, margin = reply:match("^([%d ]*)\t?(.*)$")
+  local order_s, margin, gen_s = reply:match("^([%d ]*)\t?([^\t]*)\t?(.*)$")
   margin = tonumber(margin)
   local order, seen = {}, {}
   for d in (order_s or ""):gmatch("%d+") do
@@ -271,8 +282,11 @@ local function rerank(buf, env)
       end
     end
   end
+  local own = {}  -- Rime's whole-input candidates in the order shown
+  for k, i in ipairs(slots) do own[k] = out[i] end
   -- The best correction: first only if clearly ahead of Rime's best (margin), else second when it
   -- ranks within the first `correction_show` with the (lower) showing penalty.
+  local cor
   for pos, j in ipairs(order) do
     if j > #slots then
       local c = cors[j - #slots]
@@ -285,9 +299,42 @@ local function rerank(buf, env)
         at = slots[math.max(pos, 2)] or (slots[#slots] + 1)
       end
       if at then
-        table.insert(out, at, Candidate("aipinyin", seg.start, seg._end, c.text, "〔" .. c.variant .. "〕"))
+        cor = Candidate("aipinyin", seg.start, seg._end, c.text, "〔" .. c.variant .. "〕")
+        table.insert(out, at, cor)
       end
       break
+    end
+  end
+  -- Text the model generated for the input (Rime did not offer it). The server sorted it together
+  -- with Rime's whole-input candidates; p is its place in that joint list (0 = first).
+  local function index_of(c)
+    for i, x in ipairs(out) do
+      if x == c then return i end
+    end
+  end
+  local n_gen, prev = 0, nil  -- generated ones so far (in joint order), the last one inserted
+  for p, text in (gen_s or ""):gmatch("(%d+):(%S+)") do
+    local before = tonumber(p) - n_gen  -- Rime's own candidates ahead of it
+    n_gen = n_gen + 1
+    local dup = false
+    for _, c in ipairs(out) do
+      if c.text == text then dup = true break end
+    end
+    if not dup then
+      local at
+      if before < #own then
+        at = index_of(own[before + 1])
+      elseif prev then
+        at = math.max(index_of(prev), #own > 0 and index_of(own[#own]) or 0) + 1
+      elseif #own > 0 then
+        at = index_of(own[#own]) + 1
+      else  -- never ahead of Rime's own first when it is not Chinese (e.g. an English word)
+        at = han_only(out[1] and out[1].text or "") and 1 or 2
+      end
+      -- A shown correction stays ahead: with a typo, generated text only spells the typo.
+      if cor and at <= index_of(cor) then at = index_of(cor) + 1 end
+      prev = Candidate("aipinyin", seg.start, seg._end, text, "〔AI〕")
+      table.insert(out, math.min(at, #out + 1), prev)
     end
   end
   return out

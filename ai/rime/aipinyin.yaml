@@ -20,3 +20,10 @@ patch:
     max_corrections: 8           # 最多交给模型的纠错候选数
     correction_budget_ms: 15     # 生成和查询变体的时间上限
     correction_show: 2           # 纠错候选排进前几位才显示
+    # 直接生成（试用）：模型按拼音直接生成整段文字，在每次按键的剩余时间里完成，来不及就不给。
+    # 生成的文字和 Rime 的整段候选用同一个分数排序（当作 Rime 第 10 名，再扣 generate_penalty），
+    # 候选后标〔AI〕。有纠错候选显示时，生成的排在它后面。
+    generate: true
+    generate_penalty: 2          # 在打字历史上调出（见 ai/README.md）
+    generate_max: 2              # 最多显示几个生成的候选
+    generate_min_len: 4          # 输入少于这么多字母时不生成

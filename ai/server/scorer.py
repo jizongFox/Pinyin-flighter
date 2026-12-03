@@ -44,21 +44,25 @@ class Scorer:
         return x.to(self.device), mask.to(self.device)
 
     @torch.inference_mode()
-    def score(self, ctx: str, cands: list[str]) -> list[float]:
-        """log P(cand | ctx) for each candidate, summed over the candidate's tokens."""
-        toks = [self.ids(c) for c in cands]
+    def prefix(self, ctx: str) -> tuple:
+        """(per-layer (key, value), log-probs of the next token, length) for the context, cached."""
         entry = self.prefixes.get(ctx)
         if entry is not None:
             self.prefixes.move_to_end(ctx)
-        elif max(map(len, toks)) > 1:
-            return self._score_with_context(ctx, toks)
-        else:  # single-token candidates: the context pass alone gives their probabilities
-            x = torch.tensor([self.ids(ctx or "\n")], device=self.device)
-            cache = DynamicCache(config=self.model.config)
-            out = self.model(input_ids=x, cache=cache, use_cache=True, logits_to_keep=1)
-            entry = self._remember(ctx, cache, out.logits[0, -1], x.shape[1])
+            return entry
+        x = torch.tensor([self.ids(ctx or "\n")], device=self.device)
+        cache = DynamicCache(config=self.model.config)
+        out = self.model(input_ids=x, cache=cache, use_cache=True, logits_to_keep=1)
+        return self._remember(ctx, cache, out.logits[0, -1], x.shape[1])
 
-        kv, next_lp, ctx_len = entry
+    @torch.inference_mode()
+    def score(self, ctx: str, cands: list[str]) -> list[float]:
+        """log P(cand | ctx) for each candidate, summed over the candidate's tokens."""
+        toks = [self.ids(c) for c in cands]
+        if ctx not in self.prefixes and max(map(len, toks)) > 1:
+            return self._score_with_context(ctx, toks)
+        # cached context, or single-token candidates: the context pass alone gives their probabilities
+        kv, next_lp, ctx_len = self.prefix(ctx)
         scores = next_lp[torch.tensor([t[0] for t in toks], device=self.device)]
         if max(map(len, toks)) > 1:  # remaining tokens on top of the cached context
             x, mask = self._batch(toks)

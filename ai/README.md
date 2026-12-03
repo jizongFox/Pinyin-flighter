@@ -4,6 +4,7 @@
 
 - **重排**：前 10 个候选里能拼出整段拼音的汉字候选，连同**你刚才上屏的文字**交给本机的小语言模型，按“接在上文后面哪个最通顺”重新排序。
 - **纠错**：对输入做一处修改（漏、多、按错相邻键、颠倒一个字母）得到的、能切成标准音节的拼音，用 Rime 自己的翻译器查出首选，和原候选一起交给模型打分；把握大时放第 1 位，有可能时放第 2 位，后面标出纠正后的拼音，如 `最后〔zuihou〕`。
+- **生成（试用）**：模型按拼音直接写出 Rime 没给的文字，和 Rime 的候选按同一个分数排序，最多 2 个，标 `〔AI〕`。
 
 ```
 按键 → fcitx5 → fcitx5-rime → librime（雾凇拼音 + 万象语法模型）
@@ -11,9 +12,10 @@
                                   ▼
                       rime/aipinyin.lua ── aipinyin_client.so（C，Unix socket，硬超时 80ms）
                           │ 纠错：生成变体 → Component.Translator 查首选（≤15 ms）
-                          │  AIP3 \t 截止时间 \t 输入 \t 上文 \t {排名 \t 扣分 \t 纠正拼音 \t 候选} ...
+                          │  AIP4 \t 截止时间 \t 输入 \t 生成扣分 \t 生成个数 \t 上文 \t {排名 \t 扣分 \t 纠正拼音 \t 候选} ...
                                   ▼
           aipinyin.service（systemd 用户服务）→ server/aipinyin_server.py → Qwen3-1.7B-Base（GPU）
+                                                 （打分 scorer.py，生成 generator.py）
 ```
 
 - 上文：每个 Rime 会话（即每个窗口）自己记录最近上屏的 32 个字，5 分钟不打字就清空。
@@ -70,6 +72,29 @@
 
 每条输入最慢那一键（含纠错）：中位 19 ms、p95 26 ms、最大 40 ms。
 
+## 直接生成（试用）
+
+Rime 只能从词库里组词，长句常常只有一个整句候选，重排无从选起。这一部分让模型按拼音直接写出文字（`server/generator.py`）：从上文之后开始束搜索，每一步只允许读音正好接上所敲拼音的汉字 token（多音字各个读音都算；只用《通用规范汉字表》的 8105 字，取自 Rime 层装好的雾凇 `cn_dicts/8105.dict.yaml`，找不到时用 GB2312——否则约 5% 的生成结果带繁体或日文字形，如“散歩”）。每一步只让“用掉同样多拼音”的假设互相比较（每个位置留 4 个、共 32 个）——否则用掉拼音少的假设分数天然高，长句里约一半情况下，模型本来更偏好的句子会在搜索中被丢掉（调参集长句的搜索失误 49.7% → 11.3%，报告集 7.3%）。
+
+生成出来、Rime 没给的文字当作 Rime 第 10 名、再扣 `generate_penalty` 分，**和 Rime 的整段候选用同一个分数一起排序**，最多显示 `generate_max` 个，后面标 `〔AI〕`；有纠错候选显示时排在它后面。只在每次按键剩下的时间里做（给打分留 35 ms），来不及就不给。
+
+离线评估（`eval/gen_eval.py`，报告集；“长句”是打字历史里连续 3–5 次上屏拼成的 5–12 字，上文为其之前的文字），正确答案在前 1 / 2 / 3 / 5 位的比例：
+
+| | 难题 | 普通 | 长句 |
+|---|---|---|---|
+| 不生成（重排） | 59.0 / 84.6 / 89.9 / 93.1 | 92.5 / 95.8 / 96.7 / 97.0 | 65.7 / 65.7 / 65.7 / 65.7 |
+| 最多 1 个 | 59.0 / 87.2 / 93.6 / 97.3 | 92.7 / 97.0 / 98.0 / 98.3 | 68.3 / 77.3 / 77.3 / 77.3 |
+| **最多 2 个**（采用） | 59.0 / 87.2 / 93.6 / 97.3 | 92.7 / 97.1 / 98.2 / 98.5 | 68.3 / 77.7 / 80.3 / 80.3 |
+| 最多 3 个 | 59.0 / 87.2 / 93.6 / 97.3 | 92.7 / 97.1 / 98.2 / 98.6 | 68.3 / 77.7 / 80.3 / 81.3 |
+
+扣分 2 在调参集上选出；“第 1 位扣 0、其后扣 12”的两档规则效果相同，采用更简单的统一排序。生成的最好一个单独作首选时只有 57%（长句）/ 85%（普通），不如 Rime——模型的长处在于补上 Rime 没有的整句，而不是取代词库。
+
+**限制**：生成耗时短输入中位 25–32 ms，长句中位 83 ms、p95 136 ms，超过每键 80 ms 的上限，所以**长句大多来不及**，下一步做增量生成（每敲一个字母只往前算一步）。
+
+端到端（报告集）：首选正确率难题 58.5%（少 1 条）、普通 92.6%，错字纠正不变；每条输入最慢那一键中位 40 ms、p95 70 ms、最大 95 ms（不开生成为 17 / 25 / 41 ms）；约 8.5% 的生成请求来不及、不给生成候选。
+
+关掉：`rime/aipinyin.yaml` 里 `generate: false`，重新运行 `ai/install.sh`。
+
 ## 安装 / 卸载 / 开关
 
 ```bash
@@ -107,20 +132,21 @@ ai/.venv/bin/python ai/tools/show_log.py --summary-only --all   # 含已轮转�
 
 不想记录文字：在 `systemd/aipinyin.service.in` 的 `ExecStart` 末尾加 `--no-log-text` 后重新运行 `ai/install.sh`，日志里就只剩长度、排名和耗时。
 
-可调参数在 `rime/aipinyin.yaml`（候选数、上文字数、超时、上文清空时间、纠错开关与两档扣分），服务参数见 `server/aipinyin_server.py --help`（模型、β、空闲释放时间）。改完重新运行 `ai/install.sh`。
+可调参数在 `rime/aipinyin.yaml`（候选数、上文字数、超时、上文清空时间、纠错开关与两档扣分、生成开关、扣分与个数），服务参数见 `server/aipinyin_server.py --help`（模型、β、空闲释放时间）。改完重新运行 `ai/install.sh`。
 
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
 | `server/scorer.py` | 打分：上文 KV 缓存，每个请求最多一次前向，单 token 候选直接查表 |
+| `server/generator.py` | 生成：按拼音约束的束搜索 |
 | `server/aipinyin_server.py` | 服务：协议、缓存、截止时间、空闲释放、预热、日志 |
 | `tools/show_log.py` | 查看决策日志和汇总 |
 | `rime/aipinyin.lua`、`rime/aipinyin_client.c`、`rime/aipinyin.yaml` | Rime 一侧 |
 | `rime/third_party/lua5.4/` | Lua 5.4.8 头文件（lua.org，sha256 已校验，MIT） |
 | `systemd/aipinyin.service.in` | 服务模板 |
 | `setup_env.sh`、`requirements.lock.txt` | 固定版本的环境；模型固定到提交 `ea980cb`，权重 sha256 校验 |
-| `eval/` | 测试集构建（`build_dataset.py`、`typo_dataset.py`）、离线评估（`rerank_eval.py`、`analyze.py`）、错字方案对比（`typo_eval.py`）与调参（`tune_correction.py`）、端到端评估（`e2e_eval.py`）、Rime 命令行驱动（`rime_topk.c`） |
+| `eval/` | 测试集构建（`build_dataset.py`、`typo_dataset.py`）、离线评估（`rerank_eval.py`、`analyze.py`）、错字方案对比（`typo_eval.py`）与调参（`tune_correction.py`）、直接生成（`gen_eval.py`）、端到端评估（`e2e_eval.py`）、Rime 命令行驱动（`rime_topk.c`） |
 | `tests/` | 服务测试、线上 fcitx5 测试、健康检查 |
 | `data/`（权限 700，不入库） | 本机打字历史的导出与评估结果，由 `eval/build_dataset.py`、`eval/typo_dataset.py` 生成 |
 | `legacy/` | 之前的原型与残留配置存档 |
@@ -128,7 +154,7 @@ ai/.venv/bin/python ai/tools/show_log.py --summary-only --all   # 含已轮转�
 ## 测试
 
 ```bash
-.venv/bin/python tests/test_server.py                     # 协议、截止时间、纠错扣分与领先分、日志、空闲释放（32 项）
+.venv/bin/python tests/test_server.py                     # 协议、截止时间、纠错扣分与领先分、生成、日志、空闲释放（39 项）
 eval/setup_rime.sh                                         # 准备干净的测试用 Rime 目录
 .venv/bin/python eval/e2e_eval.py /run/user/$(id -u)/aipinyin.sock   # 真实 librime+Lua+服务，含错字集
 /usr/bin/python3 tests/live_fcitx_test.py                  # 通过正在运行的 fcitx5，读屏幕候选框（6 个场景，含错字）
