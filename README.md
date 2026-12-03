@@ -1,63 +1,116 @@
-# fcitx5 + Rime（雾凇拼音 + 万象语法模型）
+<p align="center">
+  <img src="docs/images/banner.png" alt="Pinyin-flighter：本地大模型加持的 Rime 拼音输入法" width="100%">
+</p>
 
-在现有 fcitx5 上**加一个** Rime 输入法，原来的“拼音”引擎、环境变量、系统设置都不动，可一键卸载。
+<p align="center">
+  <img src="https://img.shields.io/badge/平台-Linux%20%2F%20fcitx5-2563eb" alt="Linux / fcitx5">
+  <img src="https://img.shields.io/badge/引擎-Rime%20%2B%20雾凇拼音-7c3aed" alt="Rime + 雾凇拼音">
+  <img src="https://img.shields.io/badge/模型-Qwen3--1.7B%20本机运行-16a34a" alt="Qwen3-1.7B 本机运行">
+  <img src="https://img.shields.io/badge/网络-完全离线-0f766e" alt="完全离线">
+  <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT">
+</p>
 
-```
-fcitx5 框架（不动）
- ├─ 英文键盘（不动）
- ├─ Rime  ← 新增：雾凇拼音 2026.06.30 + 万象 LTS 语法模型
- └─ 拼音（原有，不动，云拼音照旧）
-```
+> **English.** Pinyin-flighter adds a small **local** language model (Qwen3-1.7B, on your own GPU) to the Rime pinyin input method on Linux (fcitx5). It reorders candidates using what you typed before, fixes one-letter typos, writes whole sentences that Rime's dictionary gets wrong, and predicts the next word after a commit — all offline, nothing you type leaves your machine. Every feature falls back to plain Rime within 80 ms if the model is slow or absent, and every parameter was tuned and measured on a real typing history. Install and uninstall are one command each and leave the rest of the system untouched.
 
-## 安装 / 卸载
+## 为什么做这个
 
-```bash
-./install.sh     # 会要一次 sudo 密码（只用于 apt install fcitx5-rime）
-./uninstall.sh   # 精确撤销；Rime 学到的词频先备份到 state/；若装了 AI 层会先卸掉它
-```
+在 Linux 上打中文，常见的选择是 Rime：词库好、可定制，但它**不看上下文**——同一个 `dongliang`，前面写着“量化交易”还是“年轻人是国家的”，它给的首选都一样。主流输入法会看上下文、会纠错、会联想，但很多要把你打的字发到云端。
 
-两个脚本都可以重复运行。
+这个项目在 Rime 之上加一层**本机运行的小语言模型**：Rime 照常出候选，模型结合你刚才写的话来重排、补充。打的字不离开你的电脑；模型出任何问题，每个键最多等 80 ms 就退回 Rime 原样，不会卡住打字。
 
-## 可选：AI 重排层（ai/）
+## 它能做什么
 
-在 Rime 之上用本机小语言模型结合上文重排候选、纠正打错一个字母的拼音、按拼音直接生成候选（试用，标〔AI〕）、上屏后联想下一个词，不需要 root、不联网。原理、评估结果和测试见 [ai/README.md](ai/README.md)。
+<p align="center">
+  <img src="docs/images/demo.png" alt="四个功能：结合上文重排、错字纠正、整句生成、联想" width="100%">
+</p>
 
-```bash
-ai/install.sh     # 安装（需要先装好本层）
-ai/uninstall.sh   # 卸载，Rime 恢复原顺序
-```
+- **结合上文重排**：同一个拼音，模型按“接在你刚写的话后面哪个最通顺”重新排序。
+- **错字纠正**：打错一个字母（漏、多、按到旁边的键、两个字母颠倒），正确的词照样出现在前两位，后面标出纠正后的拼音，如 `最后〔zuihou〕`。
+- **整句生成**：模型按拼音直接写出 Rime 词库组不出来的整句，标 `〔AI〕`，和 Rime 的候选按同一个分数排序。逐键增量计算，每次按键回复前只要 0.2 ms。
+- **联想**：用空格或数字键上屏后，不打字就给出接下来最可能的 5 个词，按 1–5 选；其他键照常起作用。
 
-## 改动了什么
+## 效果
 
-| 改动 | 位置 | 卸载时 |
+在一位用户的真实打字历史上评测（数据不公开；每个参数在一半数据上调、在另一半上报告，方法见 [ai/README.md](ai/README.md)）：
+
+| | 纯 Rime | 加 AI 层 |
 |---|---|---|
-| 新装 1 个包 | `fcitx5-rime` | `apt remove`（仅当它是本脚本装的） |
-| 方案、词库、模型 | `~/.local/share/fcitx5/rime/` | 删除安装后新增的一切，安装前就有的（`kimpanel-theme/`）不动 |
-| 输入法列表加一项 | `~/.config/fcitx5/profile`（经 fcitx5 D-Bus 修改） | 经 D-Bus 恢复成安装前的列表（`state/profile.orig`） |
+| 同音词选错过的难题，首选正确 | 45.7% | **59.0%** |
+| 普通输入，首选正确（不添乱） | 92.4% | 92.6% |
+| 真实错字（差一个字母），正确词在前两位 | 2.1% | **53.1%** |
+| 5–12 字的长句，正确句子在前三位 | 65.7% | **81.7%** |
+| 上屏后，下一个词在前 5 个联想里 | — | 16.6% |
+| 每条输入里最慢那一键（中位 / p95） | 0.7 / 0.9 ms | 26 / 39 ms |
 
-安装前状态记录在 `state/snapshot.env` 和 `state/rime-dir-preexisting.txt`。
-下载缓存在 `cache/`，有 sha256 校验。
+我们也试过、并用数据**否掉**了一些看起来合理的做法：Rime 自带的纠错、雾凇的颠倒规则、全局模糊音都会让正确输入变差，得不偿失；按模型的最好一句直接替换首选不如 Rime 词库，所以生成的句子是“补充”而不是“取代”。
 
-## 使用
+## 工作原理
 
-- `Ctrl+,` 或左 `Shift`：在英文和 Rime 之间切换（和以前一样，只是中文变成了 Rime）
-- 原来的“拼音”：顶栏输入法菜单里选，或快速连按 `Ctrl+,`
-- `-` / `=` 翻页，`[` / `]` 以词定字，`Ctrl+Delete` 删掉/降权某个候选
-- `F4` 方案菜单（简繁等），`v` 开头打符号，`rq` / `sj` 日期时间，`cC1+2` 计算器
-- 选过的词会被记住，越用越准
+```mermaid
+flowchart LR
+    K[按键] --> F[fcitx5]
+    F --> R["fcitx5-rime / librime<br/>雾凇拼音 + 万象语法模型"]
+    R -- 候选 --> L["Lua 层 aipinyin.lua<br/>重排 · 纠错 · 生成 · 联想"]
+    L -- "Unix socket<br/>硬超时 80 ms" --> S["aipinyin 服务<br/>systemd 用户服务"]
+    S --> M[("Qwen3-1.7B-Base<br/>本机 GPU")]
+    S -- 打分 / 生成的文字 --> L
+    L -- 排好的候选 --> F
+```
 
-## 定制
+- **Rime 在前，模型在后**：模型只对 Rime 的候选打分、补充；服务没开、超时、加载中、出错时，候选与纯 Rime 逐项相同（有测试保证）。
+- **上文**：每个窗口记住最近上屏的 32 个字，模型按“接在后面是否通顺”打分；分数 = 模型对数概率 − 3·log(1 + Rime 排名)，兼顾 Rime 的词频。
+- **整句生成**：按拼音位置做约束搜索，每个位置只保留“正好拼出前 p 个字母”的最好 4 段文字；敲一个字母只需在已算好的结果上查一步，模型计算放在回复之后、下一个键之前。
+- **联想**：上屏后在输入末尾放一个空的 `prediction` 段，由 Lua 翻译器填上模型猜的词（与 librime-predict 同样的机制，但 Ubuntu 没有打包它）。
 
-改 `rime/*.custom.yaml` 后重新运行 `./install.sh`，或者直接改 `~/.local/share/fcitx5/rime/` 下同名文件，再在顶栏菜单点“重新部署”。
+## 快速开始
 
-- `rime/default.custom.yaml`：只留全拼；每页 7 个候选；中英切换交给 fcitx5 的左 Shift；方案菜单只留 F4（不抢 VS Code 的 Ctrl+\`）
-- `rime/rime_ice.custom.yaml`：语法模型参数
+需要：Debian / Ubuntu 系的 Linux 和 fcitx5（在 Ubuntu 26.04、GNOME、Wayland 上测试）；NVIDIA 显卡，约 4 GB 显存；约 10 GB 磁盘。
 
-## 选型依据（58 句整句测试，首选正确数）
+```bash
+git clone https://github.com/jizongFox/Pinyin-flighter && cd Pinyin-flighter
+./install.sh       # Rime 层：雾凇拼音 + 万象语法模型（只有 apt install fcitx5-rime 一步要 sudo）
+ai/install.sh      # AI 层：首次建 Python 环境、下载模型（约 10 GB），之后不再联网
+```
 
-| 方案 | 结果 |
-|---|---|
-| 雾凇拼音，不加模型 | 48 |
-| 雾凇 + 万象模型（官方参数） | 51 |
-| **雾凇 + 万象模型（collocation_penalty −18）** | **52** |
-| 万象拼音完整方案 | 52（错在更常见的句子上，且更复杂） |
+装好后按 `Ctrl+,` 或左 `Shift` 切到 Rime 即可。卸载：
+
+```bash
+./uninstall.sh            # 全部卸载，恢复安装前的输入法列表
+ai/uninstall.sh           # 只卸 AI 层，Rime 恢复原样
+ai/uninstall.sh --purge   # 同时删掉 Python 环境和模型
+```
+
+单独关掉某个功能：在 `ai/rime/aipinyin.yaml` 里把 `correction` / `generate` / `predict` 设成 `false`，再运行 `ai/install.sh`。临时关掉整个 AI 层：`systemctl --user stop aipinyin`。
+
+## 隐私
+
+- 模型、服务、日志都在本机；装好之后不联网。模型固定版本并校验 sha256。
+- 只有当前用户能连服务（socket 权限 600）；决策日志在 `~/.local/state/aipinyin/`（目录 700），可用 `--no-log-text` 只记长度不记文字。
+- 仓库里没有任何个人数据；评测用的打字历史只在作者本机。
+
+## 已知问题
+
+- 打长句时，第 2 位常常是一个没用的纠错候选（例如上图的“实验室家”）——纠错参数主要是在短输入上调的，正在用数据修。
+- 短词后面有时会跟一两个凑数的 `〔AI〕` 候选。
+- 联想显示时紧接着打 1–5 会选中联想词，要打数字请先按 Esc。
+- 需要 NVIDIA 显卡；CPU 上太慢。只支持全拼。
+
+## 路线图
+
+- [x] 结合上文重排、错字纠正、整句生成（逐键增量）、联想
+- [x] 一键安装 / 精确卸载，所有功能都有端到端和线上 fcitx5 测试
+- [ ] 修掉长句的无用纠错候选
+- [ ] 用你自己的选择（本机决策日志）继续调参
+- [ ] 更小、更快的模型；双拼
+
+## 文档
+
+- [ai/README.md](ai/README.md)：AI 层原理、每项评测与被否掉的方案、协议、日志、测试
+- [docs/rime-layer.md](docs/rime-layer.md)：Rime 层改了什么、怎么定制、选型依据
+- [THIRD_PARTY.md](THIRD_PARTY.md)：第三方组件与许可证
+
+## 致谢与许可证
+
+建立在这些项目之上：[Rime / librime](https://github.com/rime/librime)、[librime-lua](https://github.com/hchunhui/librime-lua)、[雾凇拼音](https://github.com/iDvel/rime-ice)、[万象拼音语法模型](https://github.com/amzxyz/rime-wanxiang-data)、[fcitx5](https://github.com/fcitx/fcitx5)、[Qwen3](https://huggingface.co/Qwen/Qwen3-1.7B-Base)。
+
+本仓库代码以 [MIT](LICENSE) 许可发布；安装时下载的雾凇拼音、语法模型、Qwen3 等保留各自的许可证，见 [THIRD_PARTY.md](THIRD_PARTY.md)。

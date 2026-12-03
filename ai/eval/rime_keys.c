@@ -5,7 +5,7 @@
 // keys, anything else is typed character by character. After each group it prints
 //   group \t handled=<1/0 per key: 0 = Rime let it through to the application> \t commit=<text>
 //   \t cands=<first 6, '|'-separated> \t ms=<time for the group, including fetching the candidates>
-// and an empty line after each script line.
+// and an empty line after each script line. RIME_KEYS_COMMENTS: each candidate followed by its comment.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "select_schema failed\n");
     return 1;
   }
+  int comments = getenv("RIME_KEYS_COMMENTS") != NULL;
   char line[4096];
   while (fgets(line, sizeof line, stdin)) {
     line[strcspn(line, "\r\n")] = 0;
@@ -82,8 +83,11 @@ int main(int argc, char** argv) {
       if (commit.text) api->free_commit(&commit);
       RIME_STRUCT(RimeContext, ctx);
       if (api->get_context(s, &ctx)) {
-        for (int i = 0; i < ctx.menu.num_candidates && i < 6; ++i)
+        for (int i = 0; i < ctx.menu.num_candidates && i < 6; ++i) {
           printf("%s%s", i ? "|" : "", ctx.menu.candidates[i].text);
+          const char* comment = ctx.menu.candidates[i].comment;
+          if (comments && comment && *comment) printf(" %s", comment);
+        }
         api->free_context(&ctx);
       }
       clock_gettime(CLOCK_MONOTONIC, &t1);
