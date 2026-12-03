@@ -362,4 +362,110 @@ function M.func(input, env)
   if not flushed then flush() end
 end
 
+-- 联想: after a commit made with space or a digit that ends in a Chinese character, the server's
+-- guesses at what comes next are shown in an empty segment tagged "prediction" and "placeholder"
+-- (librime keeps and translates such a segment; librime-predict works the same way). 1-9 pick one
+-- and commit it (and predict again, up to predict_max_chain times in a row); Escape closes them;
+-- any other key closes them and then does what it always does (space, Enter, punctuation, letters,
+-- BackSpace reach the application or Rime as if nothing had been shown).
+
+local function ends_with_han(s)
+  local cp
+  for _, c in utf8.codes(s) do cp = c end
+  return cp ~= nil and ((cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0x3400 and cp <= 0x4DBF))
+end
+
+local P = {}  -- key processor, first in engine/processors
+
+local function predict(ctx, env)
+  local c = env.committed
+  env.committed = nil  -- also stops the update below from coming back here
+  if not c or not ctx.composition:empty() or ctx.input ~= "" then return end
+  if env.key ~= "space" and env.key ~= "digit" then
+    env.chain = 0
+    return
+  end
+  env.chain = c.prediction and env.chain + 1 or 0
+  if env.chain >= env.max_chain then
+    env.chain = 0
+    return
+  end
+  if ctx:get_option("ascii_mode") or not ends_with_han(c.text) then return end
+  local text = tail(ctx:get_property("aipinyin_context") .. env.history, env.ctx_chars)
+  local deadline = client.now_ms() + env.timeout
+  local reply = client.request(env.socket, "AIPP\t" .. deadline .. "\t" .. clean(text) .. "\n", env.timeout)
+  if not reply or reply == "" or reply:sub(1, 3) == "ERR" then return end
+  ctx:set_property("aipinyin_predictions", reply)
+  local seg = Segment(0, 0)
+  seg.tags = Set({ "prediction", "placeholder" })
+  ctx.composition:push_back(seg)
+  ctx.input = ""  -- compose again: the translators fill the new segment
+end
+
+function P.init(env)
+  local cfg = env.engine.schema.config
+  env.on = cfg:get_bool("aipinyin/predict") == true and client ~= nil
+  env.timeout = cfg:get_int("aipinyin/predict_timeout_ms") or 50
+  env.max_chain = cfg:get_int("aipinyin/predict_max_chain") or 3
+  env.ctx_chars = cfg:get_int("aipinyin/context_chars") or 32
+  env.idle = cfg:get_int("aipinyin/idle_reset_s") or 300
+  env.socket = os.getenv("AIPINYIN_SOCKET")
+      or ((os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/aipinyin.sock")
+  env.history, env.last_commit, env.chain, env.commits = "", 0, 0, 0
+  if not env.on then return end
+  local context = env.engine.context
+  env.commit_conn = context.commit_notifier:connect(function(ctx)
+    local text = ctx:get_commit_text()
+    local now = os.time()
+    local given = ctx:get_property("aipinyin_context")
+    if now - env.last_commit > env.idle or given ~= env.given then env.history = "" end
+    env.given = given  -- a context handed in by a test: what is committed after it is appended
+    env.history = tail(env.history .. text, env.ctx_chars)
+    env.last_commit = now
+    env.commits = env.commits + 1
+    env.committed = { text = text, prediction = env.picking == true }
+  end)
+  env.update_conn = context.update_notifier:connect(function(ctx)
+    local ok, err = pcall(predict, ctx, env)
+    if not ok then log.warning("aipinyin predict: " .. tostring(err)) end
+  end)
+end
+
+function P.fini(env)
+  if env.commit_conn then env.commit_conn:disconnect() end
+  if env.update_conn then env.update_conn:disconnect() end
+end
+
+function P.func(key, env)
+  if not env.on or key:release() then return 2 end
+  local kc = key.keycode
+  local plain = not key:ctrl() and not key:alt()
+  env.key = (plain and kc == 0x20) and "space" or (plain and kc >= 0x30 and kc <= 0x39) and "digit" or "other"
+  local ctx = env.engine.context
+  local comp = ctx.composition
+  if comp:empty() or not comp:back():has_tag("prediction") then return 2 end
+  if env.key == "digit" and kc ~= 0x30 and comp:back():get_candidate_at(kc - 0x31) then
+    local n = env.commits
+    env.picking = true
+    ctx:select(kc - 0x31)
+    if env.commits == n then ctx:commit() end  -- without auto-commit, selecting only confirms
+    env.picking = false
+    return 1
+  end
+  ctx:clear()
+  return kc == 0xff1b and 1 or 2  -- Escape only closes; the rest carries on as usual
+end
+
+local T = {}  -- translator for the prediction segment
+
+function T.func(_, seg, env)
+  if not seg:has_tag("prediction") then return end
+  for text in env.engine.context:get_property("aipinyin_predictions"):gmatch("[^\t]+") do
+    yield(Candidate("prediction", seg.start, seg._end, text, ""))
+  end
+end
+
+M.predict_processor = P
+M.predict_translator = T
+
 return M

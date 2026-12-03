@@ -5,6 +5,7 @@
 - **重排**：前 10 个候选里能拼出整段拼音的汉字候选，连同**你刚才上屏的文字**交给本机的小语言模型，按“接在上文后面哪个最通顺”重新排序。
 - **纠错**：对输入做一处修改（漏、多、按错相邻键、颠倒一个字母）得到的、能切成标准音节的拼音，用 Rime 自己的翻译器查出首选，和原候选一起交给模型打分；把握大时放第 1 位，有可能时放第 2 位，后面标出纠正后的拼音，如 `最后〔zuihou〕`。
 - **生成（试用）**：模型按拼音直接写出 Rime 没给的文字，和 Rime 的候选按同一个分数排序，最多 2 个，标 `〔AI〕`。
+- **联想**：用空格或数字键上屏后，不打字就显示模型猜的接下来 5 个词，按 1–5 选；其他键照常起作用。
 
 ```
 按键 → fcitx5 → fcitx5-rime → librime（雾凇拼音 + 万象语法模型）
@@ -97,6 +98,24 @@ Rime 只能从词库里组词，长句常常只有一个整句候选，重排无
 
 关掉：`rime/aipinyin.yaml` 里 `generate: false`，重新运行 `ai/install.sh`。
 
+## 联想
+
+用空格或数字键上屏、且上屏文字以汉字结尾时，服务按上文（含刚上屏的字）给出接下来最可能的 5 个词（`AIPP` 请求，超时 50 ms）：模型下一个 token 的前 10 个（只取规范汉字），以及前 5 个各接最可能的 3 个，按概率取前 5。Ubuntu 没有打包 librime-predict，做法与它相同、全在 Lua 里：上屏后在输入末尾放一个打了 `prediction`、`placeholder` 标签的空段（librime 1.16 会保留并翻译这种段），由 `lua_translator@*aipinyin*predict_translator` 给出联想词。
+
+按键（`lua_processor@*aipinyin*predict_processor`，排在所有处理器最前）：
+
+| 联想显示时按 | 结果 |
+|---|---|
+| 1–5（对应的联想词） | 上屏，并接着联想；连续最多 `predict_max_chain`（3）次 |
+| Esc | 只关掉联想 |
+| 其他任何键（空格、回车、标点、字母、退格、0、Shift…） | 先关掉联想，再照常起作用：空格/回车/退格交给程序，字母开始新输入，标点照常上屏 |
+
+用标点上屏后不联想；服务没开或超时时与纯 Rime 完全一样。
+
+离线评估（`eval/predict_eval.py`，普通集的报告集 1000 次上屏，上文为其之前的文字）：下一次上屏正是第 1 个联想 8.1%，在前 5 个里 16.6%；前 5 个里有它的开头 21.3%；如果每次都选中命中的联想，最多省 9.7% 的按键。每次联想约 23 ms（新上文需重算）；真实 librime 里含联想的上屏一键 25–38 ms。
+
+关掉：`rime/aipinyin.yaml` 里 `predict: false`，重新运行 `ai/install.sh`。
+
 ## 安装 / 卸载 / 开关
 
 ```bash
@@ -121,6 +140,7 @@ Rime 层的 `rime_ice.custom.yaml` 以 `__include: aipinyin:/patch?` 可选引�
 - `~/.local/state/aipinyin/decisions.jsonl`：每行一个 JSON，目录 700、文件 600，20 MB 轮转、保留 14 天、旧文件 gzip。后台线程写入，不拖慢回复。记录类型：
   - `decision`：输入、上文、候选（Rime 排名、扣分、纠正后的拼音、模型分数）、最终顺序、纠错候选领先多少分、是否改了首选、是否命中缓存、耗时、离截止时间还剩多少（为负说明客户端已放弃、用了 Rime 原顺序）。打字时每个按键一条。
   - `commit`：敲的键、上屏的字，以及它在最近一次决策里 AI 排第几、Rime 排第几、是不是纠错候选（由 Lua 在上屏时用一个只发不收、限时 20 ms 的消息告诉服务）。
+  - `prediction`：联想的上文、给出的词、耗时；上屏时 `commit` 里标出 `prediction` 和第几个。
   - `skipped`（过期 / 模型加载中）、`service`、`error`。
 
 查看：
@@ -134,7 +154,7 @@ ai/.venv/bin/python ai/tools/show_log.py --summary-only --all   # 含已轮转�
 
 不想记录文字：在 `systemd/aipinyin.service.in` 的 `ExecStart` 末尾加 `--no-log-text` 后重新运行 `ai/install.sh`，日志里就只剩长度、排名和耗时。
 
-可调参数在 `rime/aipinyin.yaml`（候选数、上文字数、超时、上文清空时间、纠错开关与两档扣分、生成开关、扣分与个数），服务参数见 `server/aipinyin_server.py --help`（模型、β、空闲释放时间）。改完重新运行 `ai/install.sh`。
+可调参数在 `rime/aipinyin.yaml`（候选数、上文字数、超时、上文清空时间、纠错开关与两档扣分、生成开关、扣分与个数、联想开关与连续次数），服务参数见 `server/aipinyin_server.py --help`（模型、β、空闲释放时间）。改完重新运行 `ai/install.sh`。
 
 ## 目录
 
@@ -148,7 +168,7 @@ ai/.venv/bin/python ai/tools/show_log.py --summary-only --all   # 含已轮转�
 | `rime/third_party/lua5.4/` | Lua 5.4.8 头文件（lua.org，sha256 已校验，MIT） |
 | `systemd/aipinyin.service.in` | 服务模板 |
 | `setup_env.sh`、`requirements.lock.txt` | 固定版本的环境；模型固定到提交 `ea980cb`，权重 sha256 校验 |
-| `eval/` | 测试集构建（`build_dataset.py`、`typo_dataset.py`）、离线评估（`rerank_eval.py`、`analyze.py`）、错字方案对比（`typo_eval.py`）与调参（`tune_correction.py`）、直接生成（`gen_eval.py`、`incr_eval.py`）、端到端评估（`e2e_eval.py`）、Rime 命令行驱动（`rime_topk.c`） |
+| `eval/` | 测试集构建（`build_dataset.py`、`typo_dataset.py`）、离线评估（`rerank_eval.py`、`analyze.py`）、错字方案对比（`typo_eval.py`）与调参（`tune_correction.py`）、直接生成（`gen_eval.py`、`incr_eval.py`）、联想（`predict_eval.py`）、端到端评估（`e2e_eval.py`）、Rime 命令行驱动（`rime_topk.c` 打拼音取候选，`rime_keys.c` 逐键检查上屏与候选） |
 | `tests/` | 服务测试、线上 fcitx5 测试、健康检查 |
 | `data/`（权限 700，不入库） | 本机打字历史的导出与评估结果，由 `eval/build_dataset.py`、`eval/typo_dataset.py` 生成 |
 | `legacy/` | 之前的原型与残留配置存档 |
@@ -156,10 +176,11 @@ ai/.venv/bin/python ai/tools/show_log.py --summary-only --all   # 含已轮转�
 ## 测试
 
 ```bash
-.venv/bin/python tests/test_server.py                     # 协议、截止时间、纠错扣分与领先分、生成、日志、空闲释放（39 项）
+.venv/bin/python tests/test_server.py                     # 协议、截止时间、纠错扣分与领先分、生成、联想、日志、空闲释放（46 项）
+.venv/bin/python tests/test_predict.py                    # 联想的按键行为（真实 librime + 测试服务，14 项）
 eval/setup_rime.sh                                         # 准备干净的测试用 Rime 目录
 .venv/bin/python eval/e2e_eval.py /run/user/$(id -u)/aipinyin.sock   # 真实 librime+Lua+服务，含错字集
-/usr/bin/python3 tests/live_fcitx_test.py                  # 通过正在运行的 fcitx5，读屏幕候选框（6 个场景，含错字）
+/usr/bin/python3 tests/live_fcitx_test.py                  # 通过正在运行的 fcitx5，读屏幕候选框（7 个场景，含错字、联想）
 ```
 
-`live_fcitx_test.py` 会真的上屏“量化交易”“年轻人是国家的”“今天”，Rime 会记住它们的词频。`e2e_eval.py` 会把很多请求发给服务，建议对一个单独启动的测试服务运行（`server/aipinyin_server.py --socket … --log-dir …`），以免写进正式日志。
+`live_fcitx_test.py` 会真的上屏“量化交易”“年轻人是国家的”“今天”“开会”，Rime 会记住它们的词频。`e2e_eval.py` 会把很多请求发给服务，建议对一个单独启动的测试服务运行（`server/aipinyin_server.py --socket … --log-dir …`），以免写进正式日志。

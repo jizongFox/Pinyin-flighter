@@ -3,7 +3,7 @@
 usage: /usr/bin/python3 tests/live_fcitx_test.py
 
 Each scenario uses a new input context (= a new Rime session, so a fresh typing history):
-types a context and commits it with space, then types the pinyin (some with a typo). The candidates are read from
+types a context and commits it with space (predictions then show and are closed by the next letter), then types the pinyin (some with a typo). The candidates are read from
 what fcitx5 hands to the GNOME panel (org.kde.impanel2.SetLookupTable), i.e. what would be on
 screen. The final pinyin is cancelled with Escape, so nothing else is committed.
 """
@@ -126,8 +126,29 @@ def scenario(name, context_py, expect_first, typed="dongliang", within=1):
         ic.close()
 
 
+def prediction_scenario():
+    """联想: after committing with space, predictions are on screen; space then reaches the application."""
+    ic = InputContext()
+    try:
+        ic.type("kaihui")
+        panel.latest = []
+        ms = ic.key(ord(" "))
+        pump(0.3)
+        preds = list(panel.latest)
+        handled = ic.ic("ProcessKeyEvent", GLib.Variant("(uuubu)", (ord(" "), 0, 0, False, 0)), "(b)").unpack()[0]
+        ic.ic("ProcessKeyEvent", GLib.Variant("(uuubu)", (ord(" "), 0, 0, True, 0)), "(b)")
+        pump(0.3)
+        ok = ic.commits == ["开会"] and len(preds) >= 3 and not handled and not ic.cands
+        print(f"{'PASS' if ok else 'FAIL'}  联想: kaihui + space → predictions on screen={preds[:5]} "
+              f"(commit key {ms:.1f} ms); space then passed to the app={not handled}, committed={ic.commits}")
+        return ok
+    finally:
+        ic.close()
+
+
 try:
     results = [
+        prediction_scenario(),
         scenario("量化交易 → dongliang", "lianghuajiaoyi", "动量"),
         scenario("年轻人是国家的 → dongliang", "nianqingrenshiguojiade", "栋梁"),
         scenario("no context → dongliang", "", "栋梁"),

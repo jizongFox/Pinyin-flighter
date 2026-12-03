@@ -15,6 +15,7 @@ ai/models/
 # Build outputs and test Rime directories (contain test user dictionaries)
 ai/rime/build/
 ai/eval/rime_topk
+ai/eval/rime_keys
 ai/eval/rime_*/
 
 __pycache__/

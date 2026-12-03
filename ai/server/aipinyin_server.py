@@ -17,6 +17,8 @@ Protocol (one message per connection, UTF-8, tab-separated, newline-terminated):
             separated "<position>:<text>", position counted in that joint list of Rime's own
             candidates and the generated ones (0 = first); or "late" (no time to generate); or empty
   commit : AIPC \t <keys typed> \t <committed text>      (no reply; for the decision log)
+  predict: AIPP \t <deadline_ms> \t <context>   ("联想", after a commit, before any key)
+     reply: up to 5 texts that may come next, tab-separated (may be empty); or "ERR <reason>"
 rank is the candidate's position in Rime's list (0 = Rime's first choice). penalty is subtracted from
 the score (a typo correction pays one); note says where a candidate came from (the corrected pinyin
 for a correction, empty otherwise); input is what was typed. All three only feed scoring and the log.
@@ -92,7 +94,7 @@ class Service:
         self.last_lattice: Lattice | None = None
         self.n = self.hits = self.late = self.missed = 0
         self.ms = 0.0
-        self.commits = {"matched": 0, "unmatched": 0, "ai_first": 0, "rime_first": 0, "changed": 0}
+        self.commits = {"matched": 0, "unmatched": 0, "ai_first": 0, "rime_first": 0, "changed": 0, "predicted": 0}
 
     # --- logging -------------------------------------------------------------------------
 
@@ -305,6 +307,37 @@ class Service:
         if lat is not None and self.scorer is not None:
             lat.pending()
 
+    def predict(self, line: str) -> str:
+        """AIPP: what may come next after the context."""
+        self.last_used = time.monotonic()
+        f = line.rstrip("\n").split("\t")
+        if len(f) != 3:
+            return "ERR bad request"
+        try:
+            deadline = float(f[1])
+        except ValueError:
+            return "ERR bad deadline"
+        ctx = f[2][-self.ctx_chars:]
+        if time.monotonic() * 1000 > deadline:
+            self.late += 1
+            self.record("skipped", reason="late", what="predict", ctx=self.text(ctx))
+            return "ERR late"
+        gen = getattr(self.scorer, "generator", None)
+        if gen is None:
+            self.ensure_loaded()
+            self.record("skipped", reason="model loading", what="predict", ctx=self.text(ctx))
+            return "ERR loading"
+        t = time.perf_counter()
+        cands = gen.predict(ctx) if ctx else []
+        ms = (time.perf_counter() - t) * 1000
+        slack = round(deadline - time.monotonic() * 1000, 1)
+        self.recent.append({"t": time.monotonic(), "cands": cands, "ranks": list(range(len(cands))),
+                            "notes": [""] * len(cands), "order": list(range(len(cands))), "used": slack >= 0,
+                            "gens": {}, "kind": "prediction"})
+        self.record("prediction", ctx=self.text(ctx), cands=[self.text(c) for c in cands], ms=round(ms, 1),
+                    slack_ms=slack, used=slack >= 0)
+        return "\t".join(cands)
+
     def commit(self, line: str) -> None:
         """Attribute a committed text to the latest decision that offered it."""
         f = line.rstrip("\n").split("\t")
@@ -316,7 +349,13 @@ class Service:
         for d in reversed(self.recent):
             if now - d["t"] > MATCH_WINDOW_S:
                 break
+            if (d.get("kind") == "prediction") != (keys == ""):
+                continue  # a prediction is picked with nothing typed; anything typed went through a decision
             if d["used"] and (text in d["cands"] or text in d["gens"]):
+                if d.get("kind") == "prediction":
+                    match = {"prediction": True, "ai_pos": d["cands"].index(text),
+                             "age_ms": round((now - d["t"]) * 1000)}
+                    break
                 rime_first = rime_first_of(d["ranks"], d["notes"])
                 if text in d["cands"]:
                     i = d["cands"].index(text)
@@ -334,7 +373,9 @@ class Service:
                              age_ms=round((now - d["t"]) * 1000))
                 break
         c = self.commits
-        if match:
+        if match and match.get("prediction"):
+            c["predicted"] += 1
+        elif match:
             c["matched"] += 1
             c["ai_first"] += match["ai_first"]
             c["rime_first"] += match["rime_first"]
@@ -354,7 +395,8 @@ class Service:
                 self.commit(line.decode("utf-8", "replace"))
             elif line:
                 try:
-                    reply = self.answer(line.decode("utf-8", "replace"))
+                    text = line.decode("utf-8", "replace")
+                    reply = self.predict(text) if text.startswith("AIPP\t") else self.answer(text)
                 except Exception as e:  # keep serving; the client falls back to Rime's order
                     logger.exception("scoring failed")
                     self.record("error", error=f"{type(e).__name__}: {e}")
@@ -385,6 +427,9 @@ def warm_up(scorer: Scorer, beta: float) -> None:
                 scorer.order(ctx, cands[:n], list(range(n)), beta)
                 scorer.order(ctx, cands[:n][::-1], list(range(n)), beta)
         gen = getattr(scorer, "generator", None)
+        if gen:
+            scorer.prefixes.clear()
+            gen.predict(ctx)
         for s in ("nihao", "jintiantianqihenhao", "zhegefanganhaikeyidanshixuyaozaitaolunyixia") if gen else ():
             scorer.prefixes.clear()
             lat = Lattice(gen, ctx, GEN_BEAM)

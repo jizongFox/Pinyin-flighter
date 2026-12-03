@@ -71,6 +71,32 @@ class Generator:
         self.s, self.beam, self.total = scorer, beam, total
         self.table = token_table(scorer.tok)
         self.maxlen = max(map(len, self.table))
+        self.han = torch.tensor(sorted(set(itertools.chain(*self.table.values()))), device=scorer.device)
+
+    @torch.inference_mode()
+    def predict(self, ctx: str, k: int = 5, first: int = 10, second: int = 5) -> list[str]:
+        """What may come next after ctx, before any key ("联想"): the most likely next tokens of standard
+        characters, and the best `second` of them each followed by its best 3; best k by log-prob.
+        Evaluated in eval/predict_eval.py."""
+        kv, lp, _ = self.s.prefix(ctx)
+        top = lp[self.han].topk(first)
+        ids, s1 = self.han[top.indices].tolist(), top.values.tolist()
+        out = [(self.s.tok.decode([t]), s) for t, s in zip(ids, s1)]
+        n = min(second, len(ids))
+        if n:
+            cache = DynamicCache(ddp_cache_data=[(kk.expand(n, -1, -1, -1), vv.expand(n, -1, -1, -1)) for kk, vv in kv],
+                                 config=self.s.model.config)
+            x = torch.tensor([[t] for t in ids[:n]], device=self.s.device)
+            lp2 = torch.log_softmax(self.s.model(input_ids=x, cache=cache).logits[:, -1].float(), -1)[:, self.han]
+            top2 = lp2.topk(3)
+            for i in range(n):
+                for t, s in zip(self.han[top2.indices[i]].tolist(), top2.values[i].tolist()):
+                    out.append((self.s.tok.decode([ids[i], t]), s1[i] + s))
+        seen: list[str] = []
+        for text, _ in sorted(out, key=lambda c: -c[1]):
+            if text not in seen:
+                seen.append(text)
+        return seen[:k]
 
     def allowed(self, s: str) -> list[tuple[torch.Tensor, list[int]]]:
         """For each position in s: token ids that fit there, and where each one ends."""

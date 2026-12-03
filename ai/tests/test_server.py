@@ -121,6 +121,19 @@ def main() -> None:
         r = send(sock, f"AIP4\t{time.monotonic() * 1000 + 5000:.0f}\tsanbuhuijiale\t2\t2\t{walk}\t0\t0\t\t散步回家了")
         check("AIP4 incremental: continues after a key that ran out of time", len(r.split("\t")) == 3
               and r.split("\t")[2] != "late", r)
+        r = send(sock, f"AIPP\t{time.monotonic() * 1000 + 5000:.0f}\t我们明天下午开会")
+        preds = r.split("\t")
+        check("AIPP: up to 5 predictions, Chinese only", 1 <= len(preds) <= 5
+              and all(p and all("\u4e00" <= ch <= "\u9fff" for ch in p) for p in preds), r)
+        send(sock, f"AIPC\t\t{preds[0]}", reply=False)
+        check("AIPP past deadline skipped", send(sock, f"AIPP\t{time.monotonic() * 1000 - 1:.0f}\t我们") == "ERR late")
+        check("AIPP bad request rejected", send(sock, "AIPP\tsoon\t我们") == "ERR bad deadline"
+              and send(sock, "AIPP\t1") == "ERR bad request")
+        check("AIPP empty context: nothing", send(sock, f"AIPP\t{time.monotonic() * 1000 + 5000:.0f}\t") == "")
+        wait_for(lambda: find(log_dir, lambda r: r["event"] == "commit" and (r["decision"] or {}).get("prediction")), 10)
+        c = find(log_dir, lambda r: r["event"] == "commit" and (r["decision"] or {}).get("prediction"))
+        check("commit of a prediction attributed", c is not None and c["text"] == preds[0] and c["decision"]["ai_pos"] == 0,
+              json.dumps(c, ensure_ascii=False) if c else "")
         check("AIP4 bad penalty / max rejected", send(sock, f"AIP4\t{dl:.0f}\tsanbu\tx\t2\tctx\t0\t0\t\t三部") == "ERR bad penalty"
               and send(sock, f"AIP4\t{dl:.0f}\tsanbu\t2\t1.5\tctx\t0\t0\t\t三部") == "ERR bad penalty")
         wait_for(lambda: find(log_dir, lambda r: r["event"] == "commit" and r["text"] == "散步"), 10)
