@@ -135,3 +135,131 @@ class Generator:
             lp_rows = torch.log_softmax(logits, -1)
             beams = new
         return sorted(finished.items(), key=lambda kv_: -kv_[1])[:k]
+
+
+class Hyp:
+    """Text spelling a prefix of the pinyin: token ids after the context and their summed log-prob.
+    Once run through the model: kv = its tokens' keys/values (layers, 2, heads, tokens, dim) and
+    lp = log-probs of the token that may follow."""
+
+    __slots__ = ("score", "toks", "parent", "kv", "lp")
+
+    def __init__(self, score: float, toks: tuple[int, ...], parent: "Hyp | None"):
+        self.score, self.toks, self.parent = score, toks, parent
+        self.kv: torch.Tensor | None = None
+        self.lp: torch.Tensor | None = None
+
+
+class Lattice:
+    """Incremental search for one context, for input typed one letter at a time.
+
+    at[p] = the best `beam` hypotheses (distinct texts) spelling exactly the first p letters. at[p]
+    depends only on those p letters, so a new letter only adds at[len], built from at[q] (q < len)
+    and the tokens reading s[q:len]. A hypothesis is run through the model (one batched step for
+    all that need it) only when a later position needs to know what may follow it; `pending()`
+    does that for the newest position, so it can run after the reply, before the next key.
+    """
+
+    def __init__(self, gen: Generator, ctx: str, beam: int = 4):
+        self.g, self.beam, self.ctx = gen, beam, ctx
+        kv, lp, self.C = gen.s.prefix(ctx)
+        self.ctx_kv = torch.stack([torch.stack([k, v]) for k, v in kv])  # (layers, 2, 1, heads, C, dim)
+        root = Hyp(0.0, (), None)
+        root.lp = lp
+        root.kv = self.ctx_kv[:, :, 0, :, :0]
+        self.s, self.at = "", [[root]]
+        self.ids: dict[str, tuple[torch.Tensor, list[int]]] = {}
+        self.texts: dict[tuple[int, ...], str] = {}
+        self.forward_ms = 0.0
+
+    def _ids(self, py: str):
+        if py not in self.ids:
+            lst = self.g.table.get(py, [])
+            self.ids[py] = (torch.tensor(lst, dtype=torch.long, device=self.g.s.device), lst)
+        return self.ids[py]
+
+    def _text(self, toks: tuple[int, ...]) -> str:
+        if toks not in self.texts:
+            self.texts[toks] = self.g.s.tok.decode(list(toks))
+        return self.texts[toks]
+
+    @torch.inference_mode()
+    def expand(self, hyps: list[Hyp]) -> None:
+        """Run hyps (whose parents have been run) through the model in one batched step."""
+        t = time.perf_counter()
+        model, C, n = self.g.s.model, self.C, len(hyps)
+        lens = [len(h.toks) - 1 for h in hyps]  # tokens before the last, kept by the parent
+        L = max(lens)
+        layers, _, _, heads, _, dim = self.ctx_kv.shape
+        past = self.ctx_kv.new_zeros(layers, 2, n, heads, C + L, dim)
+        past[:, :, :, :, :C] = self.ctx_kv
+        mask = torch.zeros(n, 1, 1, C + L + 1, dtype=model.dtype, device=past.device)
+        for i, (h, li) in enumerate(zip(hyps, lens)):  # right-aligned; the gap is masked out
+            if li:
+                past[:, :, i, :, C + L - li:] = h.parent.kv
+            mask[i, 0, 0, C:C + L - li] = torch.finfo(model.dtype).min
+        cache = DynamicCache(ddp_cache_data=[(past[l, 0], past[l, 1]) for l in range(layers)], config=model.config)
+        x = torch.tensor([[h.toks[-1]] for h in hyps], device=past.device)
+        pos = torch.tensor([[C + li] for li in lens], device=past.device)
+        logits = model(input_ids=x, attention_mask={"full_attention": mask}, position_ids=pos,
+                       cache=cache, use_cache=True).logits[:, -1].float()
+        lp = torch.log_softmax(logits, -1)
+        K = torch.stack([layer.keys for layer in cache.layers])  # (layers, n, heads, C+L+1, dim)
+        V = torch.stack([layer.values for layer in cache.layers])
+        for i, (h, li) in enumerate(zip(hyps, lens)):
+            a = C + L - li
+            h.kv = torch.stack([K[:, i, :, a:], V[:, i, :, a:]], 1)
+            h.lp = lp[i]
+        self.forward_ms += (time.perf_counter() - t) * 1000
+
+    def _select(self, s: str, p: int) -> list[Hyp]:
+        cand = []
+        for q in range(max(0, p - self.g.maxlen), p):
+            if not self.at[q]:
+                continue
+            ids, lst = self._ids(s[q:p])
+            if not lst:
+                continue
+            rows = torch.stack([h.lp for h in self.at[q]])[:, ids].tolist()
+            for h, row in zip(self.at[q], rows):
+                cand += [(h.score + v, h, tid) for v, tid in zip(row, lst)]
+        cand.sort(key=lambda c: -c[0])
+        out, seen = [], set()
+        for score, h, tid in cand:
+            toks = h.toks + (tid,)
+            text = self._text(toks)
+            if text not in seen:  # another tokenization of the same text only wastes a place
+                seen.add(text)
+                out.append(Hyp(score, toks, h))
+                if len(out) == self.beam:
+                    break
+        return out
+
+    def update(self, s: str, until: float | None = None) -> bool:
+        """Bring the lattice to input s (reusing the common prefix with the last input). False if
+        time.monotonic() passed `until` first; what was done is kept for the next call."""
+        keep = len(os.path.commonprefix([self.s, s]))
+        del self.at[keep + 1:]
+        self.s = s[:keep]
+        for p in range(keep + 1, len(s) + 1):
+            if until is not None and time.monotonic() > until:
+                return False
+            need = [h for q in range(max(0, p - self.g.maxlen), p) if self._ids(s[q:p])[1]
+                    for h in self.at[q] if h.lp is None]
+            if need:
+                self.expand(need)
+            self.at.append(self._select(s, p))
+            self.s = s[:p]
+        return True
+
+    def results(self, k: int = 8) -> list[tuple[str, float]]:
+        """Texts spelling the whole input, best first."""
+        return [(self._text(h.toks), h.score) for h in sorted(self.at[-1], key=lambda h: -h.score)[:k]]
+
+    def pending(self) -> None:
+        """Run every hypothesis that a later letter may extend and has not been run yet through the
+        model (e.g. while waiting for the next key), so the next key needs only a lookup."""
+        n = len(self.s)
+        need = [h for q in range(max(1, n - self.g.maxlen + 1), n + 1) for h in self.at[q] if h.lp is None]
+        if need:
+            self.expand(need)

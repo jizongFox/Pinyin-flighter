@@ -9,7 +9,9 @@ Protocol (one message per connection, UTF-8, tab-separated, newline-terminated):
             both kinds of candidate, followed by \t <margin>: best correction's score minus best
             own candidate's score (penalties applied); or "ERR <reason>".
             AIP4 also generates text for the input with the LM (generator.py) in the time left before
-            the deadline. The best <gen max> generated texts Rime did not offer are scored like Rime's
+            the deadline, incrementally: the search state per context is kept between keys and
+            extended by the new letters; after replying, the newest hypotheses are run through the
+            model so that the next key needs only a lookup. The best <gen max> generated texts Rime did not offer are scored like Rime's
             own candidates (as if ranked 10th, minus <gen penalty>) and sorted together with them.
             The reply always has three fields: <order> \t <margin or empty> \t <gen>, gen = space-
             separated "<position>:<text>", position counted in that joint list of Rime's own
@@ -44,7 +46,7 @@ import torch
 from loguru import logger
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from generator import Generator  # noqa: E402
+from generator import Generator, Lattice  # noqa: E402
 from scorer import Scorer  # noqa: E402
 
 AI = Path(__file__).resolve().parent.parent
@@ -52,6 +54,8 @@ MATCH_WINDOW_S = 30  # a commit is attributed to a decision made at most this lo
 GEN_RANK = 10         # generated candidates are scored as if Rime had ranked them here (as in eval)
 GEN_RESERVE_S = 0.035  # time left after generating (a step may overrun ~10 ms), for scoring and replying
 GEN_MIN_S = 0.01      # do not start generating with less time than this
+GEN_BEAM = 4          # generation hypotheses kept per position in the pinyin
+GEN_LATTICES = 4      # contexts (windows) whose generation state is kept
 
 
 def rime_first_of(ranks: list[int], notes: list[str]) -> int:
@@ -84,6 +88,8 @@ class Service:
         self.cache: OrderedDict[str, tuple[str, list[float] | None]] = OrderedDict()
         self.cache_size = cache_size
         self.recent: deque[dict] = deque(maxlen=64)  # decisions, for attributing commits
+        self.lattices: OrderedDict[str, Lattice] = OrderedDict()  # incremental generation, per context
+        self.last_lattice: Lattice | None = None
         self.n = self.hits = self.late = self.missed = 0
         self.ms = 0.0
         self.commits = {"matched": 0, "unmatched": 0, "ai_first": 0, "rime_first": 0, "changed": 0}
@@ -119,6 +125,8 @@ class Service:
             await asyncio.sleep(min(60, self.idle_s))
             if self.scorer is not None and time.monotonic() - self.last_used > self.idle_s:
                 self.scorer = None
+                self.lattices.clear()
+                self.last_lattice = None
                 gc.collect()
                 torch.cuda.empty_cache()
                 logger.info("idle for {:.0f} min, model unloaded", self.idle_s / 60)
@@ -279,12 +287,23 @@ class Service:
         if until is not None and until - time.monotonic() < GEN_MIN_S:
             return [], "late", 0.0
         t = time.perf_counter()
-        out = gen.generate(ctx, s, k=8, until=until)
+        lat = self.lattices.pop(ctx, None) or Lattice(gen, ctx, GEN_BEAM)
+        self.lattices[ctx] = lat  # most recent last
+        while len(self.lattices) > GEN_LATTICES:
+            self.lattices.popitem(last=False)
+        self.last_lattice = lat  # its newest position is run after the reply
+        done = lat.update(s, until)  # unfinished work is kept for the next key
         ms = (time.perf_counter() - t) * 1000
-        if out is None:
+        if not done:
             return [], "late", ms
         have = set(cands)
-        return [g for g, _ in out if g not in have], "", ms
+        return [g for g, _ in lat.results() if g not in have], "", ms
+
+    def after_reply(self) -> None:
+        """Between keys: run the newest hypotheses through the model, so the next key needs only a lookup."""
+        lat, self.last_lattice = self.last_lattice, None
+        if lat is not None and self.scorer is not None:
+            lat.pending()
 
     def commit(self, line: str) -> None:
         """Attribute a committed text to the latest decision that offered it."""
@@ -342,6 +361,12 @@ class Service:
                     reply = f"ERR {type(e).__name__}"
                 writer.write(reply.encode() + b"\n")
                 await writer.drain()
+                writer.close()  # the client has its answer; now prepare for the next key
+                try:
+                    self.after_reply()
+                except Exception as e:
+                    logger.exception("generation after the reply failed")
+                    self.record("error", error=f"after reply: {type(e).__name__}: {e}")
         except (asyncio.TimeoutError, ConnectionError):
             pass
         finally:
@@ -360,9 +385,12 @@ def warm_up(scorer: Scorer, beta: float) -> None:
                 scorer.order(ctx, cands[:n], list(range(n)), beta)
                 scorer.order(ctx, cands[:n][::-1], list(range(n)), beta)
         gen = getattr(scorer, "generator", None)
-        for s in ("nihao", "shijian", "jintiantianqihenhao", "zhegefanganhaikeyidanshixuyaozaitaolunyixia") if gen else ():
+        for s in ("nihao", "jintiantianqihenhao", "zhegefanganhaikeyidanshixuyaozaitaolunyixia") if gen else ():
             scorer.prefixes.clear()
-            gen.generate(ctx, s)
+            lat = Lattice(gen, ctx, GEN_BEAM)
+            for k in range(1, len(s) + 1):  # typed letter by letter
+                lat.update(s[:k])
+                lat.pending()
     scorer.prefixes.clear()
 
 

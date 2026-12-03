@@ -113,6 +113,14 @@ def main() -> None:
         check("AIP4 does not repeat Rime's candidates", r.split("\t")[0] == "0 1" and ":散步" not in r, r)
         r = send(sock, f"AIP4\t{time.monotonic() * 1000 + 40:.0f}\tsanbu\t2\t2\t我们去公园\t0\t0\t\t三部")
         check("AIP4 without time to generate: order only, \"late\"", r == "0\t\tlate", r)
+        walk = "我们吃完晚饭以后去"  # typed letter by letter, with a wrong letter fixed on the way
+        for k, s in enumerate(["sanb", "sanbe", "sanb", "sanbu"]):
+            r = send(sock, f"AIP4\t{time.monotonic() * 1000 + 5000:.0f}\t{s}\t2\t2\t{walk}\t0\t0\t\t三部\t{k}\t0\t\t三")
+        check("AIP4 incremental: same result after a wrong letter and backspace", "散步" in r.split("\t")[2], r)
+        r = send(sock, f"AIP4\t{time.monotonic() * 1000 + 40:.0f}\tsanbuhuijia\t2\t2\t{walk}\t0\t0\t\t散步回家")
+        r = send(sock, f"AIP4\t{time.monotonic() * 1000 + 5000:.0f}\tsanbuhuijiale\t2\t2\t{walk}\t0\t0\t\t散步回家了")
+        check("AIP4 incremental: continues after a key that ran out of time", len(r.split("\t")) == 3
+              and r.split("\t")[2] != "late", r)
         check("AIP4 bad penalty / max rejected", send(sock, f"AIP4\t{dl:.0f}\tsanbu\tx\t2\tctx\t0\t0\t\t三部") == "ERR bad penalty"
               and send(sock, f"AIP4\t{dl:.0f}\tsanbu\t2\t1.5\tctx\t0\t0\t\t三部") == "ERR bad penalty")
         wait_for(lambda: find(log_dir, lambda r: r["event"] == "commit" and r["text"] == "散步"), 10)
