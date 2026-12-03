@@ -1,0 +1,23 @@
+# Private: typing history and everything derived from it, personal report
+ai/data/
+REPORT.md
+
+# Machine-specific install state and config backups
+state/
+ai/state/
+backup/
+
+# Downloads and environments (re-created and checksummed by the scripts)
+cache/
+ai/.venv/
+ai/models/
+
+# Build outputs and test Rime directories (contain test user dictionaries)
+ai/rime/build/
+ai/eval/rime_topk
+ai/eval/rime_user/
+ai/eval/rime_ai/
+
+__pycache__/
+*.pyc
+*.log

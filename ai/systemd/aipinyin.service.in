@@ -1,0 +1,13 @@
+[Unit]
+Description=aipinyin: local language model that reorders Rime candidates using the preceding text
+Documentation=file://@AI@/README.md
+
+[Service]
+ExecStart=@AI@/.venv/bin/python @AI@/server/aipinyin_server.py
+Environment=HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=default.target

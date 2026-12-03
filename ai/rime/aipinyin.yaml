@@ -1,0 +1,10 @@
+# 由 rime_ice.custom.yaml 可选引用（__include: aipinyin:/patch?）。
+# 删除本文件并重新部署，即恢复纯 Rime。
+patch:
+  engine/filters/@before last:
+    lua_filter@*aipinyin
+  aipinyin:
+    candidates: 10       # 参与重排的前几个候选
+    context_chars: 32    # 发给模型的上文字数
+    timeout_ms: 80       # 超时后保持 Rime 原顺序
+    idle_reset_s: 300    # 停止打字多久后清空上文

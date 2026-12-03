@@ -1,0 +1,14 @@
+# 覆盖雾凇拼音 default.yaml 的少数设置
+patch:
+  # 只保留全拼
+  schema_list:
+    - schema: rime_ice
+  # 与原 fcitx5 拼音的每页候选数一致
+  menu/page_size: 7
+  # 去掉 Ctrl+` / Ctrl+Shift+`，避免抢走 VS Code 等程序的终端快捷键
+  switcher/hotkeys:
+    - F4
+  # 中英切换交给 fcitx5 自己的左 Shift（与原来的用法一致），
+  # 避免 Rime 和 fcitx5 同时响应 Shift 导致状态错乱
+  ascii_composer/switch_key/Shift_L: noop
+  ascii_composer/switch_key/Shift_R: noop

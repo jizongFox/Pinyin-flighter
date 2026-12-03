@@ -1,0 +1,11 @@
+[Addon]
+Name=Cloud Pinyin (fake V0)
+Category=Module
+Version=@PROJECT_VERSION@
+Library=libcloudpinyin-fake
+Type=SharedLibrary
+OnDemand=True
+Configurable=False
+
+[Addon/Dependencies]
+0=core:5.1.13

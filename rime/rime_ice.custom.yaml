@@ -1,0 +1,14 @@
+# 给雾凇拼音挂上万象语法模型（需要 librime-plugin-octagram）
+# 参数以万象官方推荐为基础，collocation_penalty 由 -14 调到 -18：
+# 在 58 句测试集上，整句首选正确数 不加模型 48 → 官方参数 51 → 当前 52。
+patch:
+  # 可选的 AI 重排层（ai/install.sh 放入 aipinyin.yaml）；文件不存在时不起作用
+  __include: aipinyin:/patch?
+  grammar:
+    language: wanxiang-lts-zh-hans
+    collocation_max_length: 6
+    collocation_min_length: 2
+    collocation_penalty: -18
+    non_collocation_penalty: -6
+    weak_collocation_penalty: -100
+    rear_penalty: -18
