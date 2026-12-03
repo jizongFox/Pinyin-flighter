@@ -45,9 +45,15 @@ function M.init(env)
   env.cache, env.cache_n = {}, 0
   env.notifier = env.engine.context.commit_notifier:connect(function(ctx)
     local now = os.time()
+    local text = ctx:get_commit_text()
     if now - env.last_commit > env.idle then env.history = "" end
-    env.history = tail(env.history .. ctx:get_commit_text(), env.ctx_chars)
+    env.history = tail(env.history .. text, env.ctx_chars)
     env.last_commit = now
+    -- Tell the server what was finally committed (and from which keys), for its decision log.
+    if client and client.notify then
+      pcall(client.notify, env.socket,
+            "AIPC\t" .. ctx.input:gsub("[\t\r\n]", " ") .. "\t" .. text:gsub("[\t\r\n]", " ") .. "\n", 20)
+    end
   end)
 end
 
