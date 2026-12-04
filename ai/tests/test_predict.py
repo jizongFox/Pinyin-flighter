@@ -5,6 +5,7 @@ Types key sequences with eval/rime_keys and checks what each key does while pred
 """
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,9 +23,9 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}")
 
 
-def run(script: list[str], sock: str) -> list[list[dict]]:
+def run(script: list[str], sock: str, rime_dir: Path = EVAL / "rime_ai") -> list[list[dict]]:
     """Per script line, per key group: {group, handled, commit, cands, ms}."""
-    out = subprocess.run([str(EVAL / "rime_keys"), str(EVAL / "rime_ai"), "rime_ice"], input="\n".join(script) + "\n",
+    out = subprocess.run([str(EVAL / "rime_keys"), str(rime_dir), "rime_ice"], input="\n".join(script) + "\n",
                          capture_output=True, text=True, check=True, env=dict(os.environ, AIPINYIN_SOCKET=sock)).stdout
     res = []
     for block in out.strip("\n").split("\n\n"):
@@ -50,7 +51,7 @@ def main() -> None:
             if "loaded in" in line:
                 break
         lines = [
-            "kaihui {space} 1 {space}",    # 0 commit with space; pick; space passes through
+            "kaihui {space} 1 {space}",    # 0 commit with space; pick with 1; space picks the first
             "kaihui {space} {Escape} wo",  # 1 Escape closes; letters start new input
             "kaihui {space} {BackSpace}",  # 2
             "kaihui {space} {comma}",      # 3
@@ -59,6 +60,7 @@ def main() -> None:
             "kaihui {comma}",              # 6 committed with punctuation: no prediction
             "kaihui 1 {Return}",           # 7 committed with a digit
             "kaihui {space} {Shift_L}",    # 8
+            "kaihui {space} {space} {space} {space} {space}",  # 9 space picks, three in a row, then a space
         ]
         # a context of its own per line: what a line commits is appended to its context only
         script = [f"第{i + 1}件事，我们明天\t{keys}" for i, keys in enumerate(lines)]
@@ -70,8 +72,13 @@ def main() -> None:
         check("1 commits the first prediction and predicts again", pick["handled"] == "1"
               and pick["commit"] == space["cands"][0] and pick["cands"] and pick["cands"] != space["cands"],
               f"{pick['commit']} -> {pick['cands']}")
-        check("space while predictions show: passes through, closes them",
-              r[0][3]["handled"] == "0" and not r[0][3]["cands"] and not r[0][3]["commit"])
+        check("space while predictions show: commits the first", r[0][3]["handled"] == "1"
+              and r[0][3]["commit"] == pick["cands"][0], f"{r[0][3]['commit']} -> {r[0][3]['cands']}")
+        spaces = r[9]
+        check("space again and again: three predictions in a row, then a real space",
+              all(g["handled"] == "1" and g["commit"] == prev["cands"][0] for prev, g in zip(spaces[1:4], spaces[2:5]))
+              and not spaces[4]["cands"] and spaces[5]["handled"] == "0" and not spaces[5]["commit"],
+              " / ".join(f"{g['commit']}:{len(g['cands'])}" for g in spaces[1:]))
         check("Escape: closes them, consumed", r[1][2]["handled"] == "1" and not r[1][2]["cands"])
         check("letters after Escape: new input as usual", r[1][3]["handled"] == "11" and "我" in r[1][3]["cands"])
         check("BackSpace: passes through, closes them", r[2][2]["handled"] == "0" and not r[2][2]["cands"])
@@ -88,6 +95,15 @@ def main() -> None:
         check("Shift closes them", not r[8][2]["cands"])
         worst = max(g["ms"] for g in (r[0][1], r[0][2], r[1][1], r[7][1]))
         check("committing with a prediction stays fast", worst < 100, f"slowest {worst:.0f} ms")
+
+        nospace = tmp / "rime_nospace"  # the same with predict_space_selects: false
+        shutil.copytree(EVAL / "rime_ai", nospace, symlinks=True)
+        yaml = nospace / "aipinyin.yaml"
+        yaml.write_text(yaml.read_text(encoding="utf-8").replace("predict_space_selects: true", "predict_space_selects: false"),
+                        encoding="utf-8")
+        off = run(script[:1], sock, nospace)
+        check("predict_space_selects: false: space passes through, closes them", off[0][1]["cands"]
+              and off[0][3]["handled"] == "0" and not off[0][3]["cands"] and not off[0][3]["commit"])
 
         plain = run(script, str(tmp / "missing.sock"))
         check("no server: no predictions, keys behave as in plain Rime",

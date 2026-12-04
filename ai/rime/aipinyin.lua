@@ -365,9 +365,10 @@ end
 -- 联想: after a commit made with space or a digit that ends in a Chinese character, the server's
 -- guesses at what comes next are shown in an empty segment tagged "prediction" and "placeholder"
 -- (librime keeps and translates such a segment; librime-predict works the same way). 1-9 pick one
--- and commit it (and predict again, up to predict_max_chain times in a row); Escape closes them;
--- any other key closes them and then does what it always does (space, Enter, punctuation, letters,
--- BackSpace reach the application or Rime as if nothing had been shown).
+-- and space the first (unless predict_space_selects is false) and commit it (and predict again, up
+-- to predict_max_chain times in a row); Escape closes them; any other key closes them and then does
+-- what it always does (Enter, punctuation, letters, BackSpace reach the application or Rime as if
+-- nothing had been shown).
 
 local function ends_with_han(s)
   local cp
@@ -407,6 +408,7 @@ function P.init(env)
   env.on = cfg:get_bool("aipinyin/predict") == true and client ~= nil
   env.timeout = cfg:get_int("aipinyin/predict_timeout_ms") or 50
   env.max_chain = cfg:get_int("aipinyin/predict_max_chain") or 3
+  env.space_picks = cfg:get_bool("aipinyin/predict_space_selects") ~= false
   env.ctx_chars = cfg:get_int("aipinyin/context_chars") or 32
   env.idle = cfg:get_int("aipinyin/idle_reset_s") or 300
   env.socket = os.getenv("AIPINYIN_SOCKET")
@@ -444,10 +446,11 @@ function P.func(key, env)
   local ctx = env.engine.context
   local comp = ctx.composition
   if comp:empty() or not comp:back():has_tag("prediction") then return 2 end
-  if env.key == "digit" and kc ~= 0x30 and comp:back():get_candidate_at(kc - 0x31) then
+  local pick = (env.key == "digit" and kc ~= 0x30) and kc - 0x31 or (env.key == "space" and env.space_picks) and 0 or nil
+  if pick and comp:back():get_candidate_at(pick) then
     local n = env.commits
     env.picking = true
-    ctx:select(kc - 0x31)
+    ctx:select(pick)
     if env.commits == n then ctx:commit() end  -- without auto-commit, selecting only confirms
     env.picking = false
     return 1

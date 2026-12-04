@@ -127,7 +127,8 @@ def scenario(name, context_py, expect_first, typed="dongliang", within=1):
 
 
 def prediction_scenario():
-    """联想: after committing with space, predictions are on screen; space then reaches the application."""
+    """联想: after committing with space, predictions are on screen; space then commits the first,
+    Escape closes the next ones."""
     ic = InputContext()
     try:
         ic.type("kaihui")
@@ -135,12 +136,13 @@ def prediction_scenario():
         ms = ic.key(ord(" "))
         pump(0.3)
         preds = list(panel.latest)
-        handled = ic.ic("ProcessKeyEvent", GLib.Variant("(uuubu)", (ord(" "), 0, 0, False, 0)), "(b)").unpack()[0]
-        ic.ic("ProcessKeyEvent", GLib.Variant("(uuubu)", (ord(" "), 0, 0, True, 0)), "(b)")
+        ic.key(ord(" "))
         pump(0.3)
-        ok = ic.commits == ["开会"] and len(preds) >= 3 and not handled and not ic.cands
+        ic.key(ESCAPE)
+        pump(0.3)
+        ok = len(preds) >= 3 and ic.commits == ["开会", preds[0]] and not ic.cands
         print(f"{'PASS' if ok else 'FAIL'}  联想: kaihui + space → predictions on screen={preds[:5]} "
-              f"(commit key {ms:.1f} ms); space then passed to the app={not handled}, committed={ic.commits}")
+              f"(commit key {ms:.1f} ms); space then committed the first, Escape closed: committed={ic.commits}")
         return ok
     finally:
         ic.close()

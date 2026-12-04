@@ -31,8 +31,9 @@ patch:
     generate_penalty: 2          # 在打字历史上调出（见 ai/README.md）
     generate_max: 2              # 最多显示几个生成的候选
     generate_min_len: 4          # 输入少于这么多字母时不生成
-    # 联想：用空格或数字键上屏、且以汉字结尾时，显示模型猜的接下来 5 个词。按 1–5 选（选后接着联想，
-    # 最多连续 predict_max_chain 次）；Esc 关掉；其他任何键先关掉联想、再照常起作用。
+    # 联想：用空格或数字键上屏、且以汉字结尾时，显示模型猜的接下来 5 个词。按 1–5 选、空格选第 1 个
+    # （选后接着联想，最多连续 predict_max_chain 次）；Esc 关掉；其他任何键先关掉联想、再照常起作用。
     predict: true
+    predict_space_selects: true  # false：空格不选联想词，而是关掉联想、照常输入空格
     predict_timeout_ms: 50       # 超时就不显示联想
     predict_max_chain: 3
