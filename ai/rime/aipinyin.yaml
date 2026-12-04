@@ -8,7 +8,7 @@ patch:
   engine/translators/@next:
     lua_translator@*aipinyin*predict_translator
   aipinyin:
-    candidates: 10       # 参与重排的前几个候选
+    candidates: 20       # 参与重排的前几个候选（其中能拼出整段输入的汉字候选才交给模型）
     context_chars: 32    # 发给模型的上文字数
     timeout_ms: 80       # 超时后保持 Rime 原顺序
     idle_reset_s: 300    # 停止打字多久后清空上文
