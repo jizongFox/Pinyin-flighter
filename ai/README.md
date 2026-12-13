@@ -167,6 +167,23 @@ ai/.venv/bin/python ai/tools/show_log.py --summary-only --all   # 含已轮转�
 
 可调参数在 `rime/aipinyin.yaml`（候选数、上文字数、超时、上文清空时间、纠错开关与两档扣分、生成开关、扣分与个数、联想开关与连续次数），服务参数见 `server/aipinyin_server.py --help`（模型、β、空闲释放时间）。改完重新运行 `ai/install.sh`。
 
+### 本地使用统计和候选实验
+
+以下命令从仓库根目录运行。`usage_eval.py` 按本地时间读取当前和轮转日志，区分旧服务归因、严格近似归因、不确定上屏。输出只有计数和汇总；默认比较生成过滤、联想 3/5、空闲时限和按时间回放的词频策略。`--summary-only` 略过排序回放，`--since`、`--until` 可固定时段。
+
+```bash
+ai/.venv/bin/python ai/eval/usage_eval.py --days 7
+ai/.venv/bin/python ai/tests/test_usage_eval.py
+```
+
+- 严格归因也不能确认每项都在面板可见：用同键相邻决策重建候选槽，不把未记录的窗口、缓存缺失或跳过当作负例。历史回放预测的是原选择在新顺序的位置，不能预测用户看到新菜单会选什么。
+- 诊断时可设 `log_selected_candidate: true`。新版服务用临时请求标识区分不同 Rime 会话的同键同词，同时记录 librime 直接看到的来源和菜单索引。分段合成、找不到请求或超出关联时限时，不按文本猜测归因。旧协议继续可用；`--no-log-text` 仍不记录文字。
+- `predict_max_candidates: 3` 可试用较短联想菜单，限制作用在表情等过滤之后；默认 `5` 沿用原有行为，即模型出最多 5 个词，后续过滤可能额外插入表情。空格和连续次数仍由各自开关控制。
+- 测试服务可用 `--generation-policy rime-second`（生成候选必须达到第二个整段原生候选的分数），或 `rime-second-and-short`（另对只有一个整段原生候选且少于 9 个拼音字母的输入按分差过滤）。未指定时为 `off`，仍按原规则显示 `〔AI〕`。这些选项只影响排序或展示，生成和打分照常计算。
+- 空闲释放对照使用现有的 `--idle-unload-min`，默认 30。需自定义日用服务时，用 `systemctl --user edit aipinyin.service` 在 drop-in 中清空并重写 `ExecStart`，保留原命令与参数，再加想试用的参数；先用 `systemctl --user cat aipinyin.service` 确认现有路径和参数。重启用户服务后生效，删除对应 override 后可恢复默认值。
+
+独立对照（需要本机评测数据、已准备的 Rime 测试目录及模型，在隔离副本运行）：`ai/.venv/bin/python ai/eval/generation_filter_eval.py --policy rime-second-and-short`。依次启动两个测试服务，重放同一批键。每次只额外加载一个模型。不要把评测请求发给日用服务。
+
 ## 目录
 
 | 路径 | 内容 |
@@ -187,9 +204,11 @@ ai/.venv/bin/python ai/tools/show_log.py --summary-only --all   # 含已轮转�
 ## 测试
 
 ```bash
-.venv/bin/python tests/test_server.py                     # 协议、截止时间、纠错扣分与领先分、生成、联想、日志、空闲释放（46 项）
-.venv/bin/python tests/test_predict.py                    # 联想的按键行为（真实 librime + 测试服务，16 项）
+.venv/bin/python tests/test_server.py                     # 协议、截止时间、纠错、生成、联想、日志、空闲释放（50 项）
+.venv/bin/python tests/test_predict.py                    # 联想的按键行为（真实 librime + 测试服务，18 项）
+.venv/bin/python tests/test_usage_eval.py                 # 日志归因、回放与空闲模拟（10 项，无需 GPU）
 eval/setup_rime.sh                                         # 准备干净的测试用 Rime 目录
+.venv/bin/python tests/test_attribution.py                # 已准备测试目录；真实 librime + 仿真评分器，无需 GPU
 .venv/bin/python eval/e2e_eval.py /run/user/$(id -u)/aipinyin.sock   # 真实 librime+Lua+服务，含错字集
 /usr/bin/python3 tests/live_fcitx_test.py                  # 通过正在运行的 fcitx5，读屏幕候选框（7 个场景，含错字、联想）
 ```

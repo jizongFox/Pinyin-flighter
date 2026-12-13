@@ -137,6 +137,45 @@ local function clean(s)
   return (s:gsub("[\t\r\n]", " "))
 end
 
+local function selected_fields(ctx, text)
+  local seg = ctx.composition:back()
+  local cand = ctx:get_selected_candidate()
+  if not cand or not seg or cand.text ~= text or cand.start ~= 0 or cand._end ~= #ctx.input then
+    return nil  -- raw text, combined segments, or unavailable selection
+  end
+  local source
+  if seg:has_tag("prediction") then
+    source = "prediction"
+  elseif cand.type == "aipinyin" then
+    if cand.comment == "〔AI〕" then
+      source = "generated"
+    elseif cand.comment:match("^〔[a-z]+〕$") then
+      source = "correction"
+    end
+  elseif seg:has_tag("abc") and han_only(text) then
+    source = "rime"
+  end
+  return source, seg.selected_index
+end
+
+local function init_trace(env, cfg)
+  env.log_selected = cfg:get_bool("aipinyin/log_selected_candidate") == true
+  if not env.log_selected then return end
+  local file = io.open("/proc/sys/kernel/random/uuid", "r")
+  if file then
+    env.trace_id = file:read("*l")
+    file:close()
+  end
+  env.trace_seq = 0
+end
+
+local function traced_request(env, request)
+  if not env.trace_id then return request end
+  env.trace_seq = env.trace_seq + 1
+  local trace = env.trace_id .. ":" .. env.trace_seq
+  return "AIPT\t" .. trace .. "\t" .. request, trace
+end
+
 function M.init(env)
   local cfg = env.engine.schema.config
   env.k = cfg:get_int("aipinyin/candidates") or 10
@@ -155,6 +194,8 @@ function M.init(env)
   env.gen_min = cfg:get_int("aipinyin/generate_min_len") or 4
   env.gen_penalty = tostring(tonumber(cfg:get_string("aipinyin/generate_penalty") or "") or 2)
   env.gen_max = tostring(cfg:get_int("aipinyin/generate_max") or 2)
+  env.predict_limit = cfg:get_int("aipinyin/predict_max_candidates") or 5
+  init_trace(env, cfg)
   if cfg:get_bool("aipinyin/correction") ~= false and client then
     local ok, tran = pcall(Component.Translator, env.engine, "", "script_translator@translator")
     if ok and tran then
@@ -175,7 +216,20 @@ function M.init(env)
     env.last_commit = now
     -- Tell the server what was finally committed (and from which keys), for its decision log.
     if client and client.notify then
-      pcall(client.notify, env.socket, "AIPC\t" .. clean(ctx.input) .. "\t" .. clean(text) .. "\n", 20)
+      local fields = ""
+      if env.log_selected then
+        local ok, source, index = pcall(selected_fields, ctx, text)
+        source = ok and source or nil
+        local trace
+        if source == "prediction" then
+          trace = ctx:get_property("aipinyin_prediction_trace")
+        elseif source and env.trace_input == ctx.input then
+          trace = env.trace
+        end
+        fields = "\t" .. (source or "") .. "\t" .. (source and index or "") .. "\t" .. (trace or "")
+        env.trace, env.trace_input = nil, nil
+      end
+      pcall(client.notify, env.socket, "AIPC\t" .. clean(ctx.input) .. "\t" .. clean(text) .. fields .. "\n", 20)
     end
   end)
 end
@@ -220,6 +274,7 @@ end
 
 -- Returns buf reordered (possibly with a correction inserted), or nil to keep Rime's order.
 local function rerank(buf, env)
+  env.trace, env.trace_input = nil, nil
   local context = env.engine.context
   local seg = context.composition:back()
   -- Only plain pinyin; leave radical lookup, symbols, numbers etc. alone.
@@ -248,15 +303,23 @@ local function rerank(buf, env)
     parts[#parts + 1] = "0\t" .. c.penalty .. "\t" .. c.variant .. "\t" .. c.text
   end
   local key = table.concat(parts, "\t")
-  local reply = env.cache[key]
+  local cached = env.cache[key]
+  local reply, trace
+  if cached then reply, trace = cached.reply, cached.trace end
   if not reply then
     -- The deadline lets the server skip requests we have already given up on.
     local deadline = client.now_ms() + env.timeout
-    reply = client.request(env.socket, head .. "\t" .. deadline .. "\t" .. key .. "\n", env.timeout)
+    local request
+    request, trace = traced_request(env, head .. "\t" .. deadline .. "\t" .. key .. "\n")
+    reply = client.request(env.socket, request, env.timeout)
+    if trace and reply == "ERR bad request" then  -- older service does not understand AIPT
+      -- Do not start a second socket round-trip from the input path. Future requests use AIP3/4.
+      env.trace_id = nil
+    end
     if not reply or reply:sub(1, 3) == "ERR" then return nil end
     if not reply:match("\tlate$") then  -- generation ran out of time: ask again next time
       if env.cache_n >= 256 then env.cache, env.cache_n = {}, 0 end
-      env.cache[key], env.cache_n = reply, env.cache_n + 1
+      env.cache[key], env.cache_n = { reply = reply, trace = trace }, env.cache_n + 1
     end
   end
 
@@ -337,10 +400,28 @@ local function rerank(buf, env)
       table.insert(out, math.min(at, #out + 1), prev)
     end
   end
+  if trace and seg.start == 0 and seg._end == #context.input then
+    env.trace, env.trace_input = trace, context.input
+  end
   return out
 end
 
 function M.func(input, env)
+  local seg = env.engine.context.composition:back()
+  if env.predict_limit == 3 and seg and seg:has_tag("prediction") then
+    -- This filter follows the emoji/variant filters and precedes the final uniquifier.
+    -- Limit the menu here, so both the panel and numeric selection see the same candidates.
+    local seen, n = {}, 0
+    for cand in input:iter() do
+      if not seen[cand.text] then
+        seen[cand.text] = true
+        n = n + 1
+        yield(cand)
+        if n == env.predict_limit then break end
+      end
+    end
+    return
+  end
   local buf, flushed = {}, false
   local function flush()
     local out
@@ -394,9 +475,12 @@ local function predict(ctx, env)
   if ctx:get_option("ascii_mode") or not ends_with_han(c.text) then return end
   local text = tail(ctx:get_property("aipinyin_context") .. env.history, env.ctx_chars)
   local deadline = client.now_ms() + env.timeout
-  local reply = client.request(env.socket, "AIPP\t" .. deadline .. "\t" .. clean(text) .. "\n", env.timeout)
+  local request, trace = traced_request(env, "AIPP\t" .. deadline .. "\t" .. clean(text) .. "\n")
+  local reply = client.request(env.socket, request, env.timeout)
+  if trace and reply == "ERR bad request" then env.trace_id = nil end
   if not reply or reply == "" or reply:sub(1, 3) == "ERR" then return end
   ctx:set_property("aipinyin_predictions", reply)
+  if env.log_selected then ctx:set_property("aipinyin_prediction_trace", trace or "") end
   local seg = Segment(0, 0)
   seg.tags = Set({ "prediction", "placeholder" })
   ctx.composition:push_back(seg)
@@ -406,6 +490,7 @@ end
 function P.init(env)
   local cfg = env.engine.schema.config
   env.on = cfg:get_bool("aipinyin/predict") == true and client ~= nil
+  init_trace(env, cfg)
   env.timeout = cfg:get_int("aipinyin/predict_timeout_ms") or 50
   env.max_chain = cfg:get_int("aipinyin/predict_max_chain") or 3
   env.space_picks = cfg:get_bool("aipinyin/predict_space_selects") ~= false

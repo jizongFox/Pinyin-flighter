@@ -41,8 +41,11 @@ def show(r: dict) -> str:
             note = f"〔{c['note']}〕" if c.get("note") else ""
             parts.append(f"{c['text']}{note}(r{c['rime_rank']}{lm})")
         g = r.get("generated") or {}
-        for pos in sorted(g.get("shown") or []):  # generated candidates shown, at their places
-            j = sorted(range(len(g["cands"])), key=lambda j: -g["lm"][j])[sorted(g["shown"]).index(pos)]
+        shown = g.get("shown") or []
+        indices = g.get("shown_indices")
+        if indices is None and shown:  # best-effort: legacy scores were rounded
+            indices = sorted(range(len(g["cands"])), key=lambda j: -g["lm"][j])
+        for pos, j in zip(shown, indices or []):
             parts.insert(min(pos, len(parts)), f"{g['cands'][j]}〔AI〕({g['lm'][j]:.1f})")
         flags = [s for s, on in (("CHANGED", r["changed"]), ("cache", r["cache"]), ("too late", not r["used"])) if on]
         ctx = r["ctx"] if isinstance(r["ctx"], int) else "…" + r["ctx"][-12:]
@@ -58,6 +61,8 @@ def show(r: dict) -> str:
         else:
             how = (f"AI #{d['ai_pos'] + 1}, Rime #{d['rime_rank'] + 1}" + (f"  correction 〔{d['correction']}〕" if d.get("correction") else "")
                    + ("  (AI changed the first)" if d.get("changed") else ""))
+        if selection := r.get("selection"):
+            how += f"  [librime: {selection['source']} #{selection['index'] + 1}]"
         return f"{t} commit  {r['keys'] or '(nothing typed)'} → {r['text']}   {how}"
     if ev == "prediction":
         ctx = r["ctx"] if isinstance(r["ctx"], int) else "…" + r["ctx"][-12:]

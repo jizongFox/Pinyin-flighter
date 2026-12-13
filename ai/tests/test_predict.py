@@ -105,6 +105,19 @@ def main() -> None:
         check("predict_space_selects: false: space passes through, closes them", off[0][1]["cands"]
               and off[0][3]["handled"] == "0" and not off[0][3]["cands"] and not off[0][3]["commit"])
 
+        limited = tmp / "rime_three"
+        shutil.copytree(EVAL / "rime_ai", limited, symlinks=True)
+        yaml = limited / "aipinyin.yaml"
+        yaml.write_text(yaml.read_text(encoding="utf-8").replace("predict_max_candidates: 5", "predict_max_candidates: 3"),
+                        encoding="utf-8")
+        keys = ["我们明天\tkaihui {space} 1 {space}", "稍后见，我们明天\tkaihui {space} 4"]
+        three, outside = run(keys, sock, limited)
+        check("prediction limit: three menu positions; space and 1 still select the first",
+              len(three[1]["cands"]) == len(three[2]["cands"]) == 3
+              and three[2]["commit"] == three[1]["cands"][0] and three[3]["commit"] == three[2]["cands"][0])
+        check("prediction limit: digit 4 is passed through", len(outside[1]["cands"]) == 3
+              and outside[2]["handled"] == "0" and not outside[2]["commit"] and not outside[2]["cands"])
+
         plain = run(script, str(tmp / "missing.sock"))
         check("no server: no predictions, keys behave as in plain Rime",
               all(not g["cands"] for rows in plain for g in rows if g["commit"] and g["group"] != "kaihui")

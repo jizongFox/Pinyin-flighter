@@ -16,7 +16,10 @@ Protocol (one message per connection, UTF-8, tab-separated, newline-terminated):
             The reply always has three fields: <order> \t <margin or empty> \t <gen>, gen = space-
             separated "<position>:<text>", position counted in that joint list of Rime's own
             candidates and the generated ones (0 = first); or "late" (no time to generate); or empty
-  commit : AIPC \t <keys typed> \t <committed text>      (no reply; for the decision log)
+   trace : AIPT \t <temporary request id> \t <AIP3/AIP4/AIPP request> (opt-in; same reply)
+   commit : AIPC \t <keys typed> \t <committed text> [\t <selected source> \t <selected index>
+                                                      [\t <request id or empty>]]
+            With the request-id field present, there is no heuristic fallback. No reply.
   predict: AIPP \t <deadline_ms> \t <context>   ("联想", after a commit, before any key)
      reply: up to 5 texts that may come next, tab-separated (may be empty); or "ERR <reason>"
 rank is the candidate's position in Rime's list (0 = Rime's first choice). penalty is subtracted from
@@ -37,6 +40,7 @@ import gc
 import json
 import math
 import os
+import re
 import signal
 import sys
 import time
@@ -49,15 +53,16 @@ from loguru import logger
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from generator import Generator, Lattice  # noqa: E402
+from generation_policy import GEN_RANK, POLICIES, joint_generated  # noqa: E402
 from scorer import Scorer  # noqa: E402
 
 AI = Path(__file__).resolve().parent.parent
 MATCH_WINDOW_S = 30  # a commit is attributed to a decision made at most this long before
-GEN_RANK = 10         # generated candidates are scored as if Rime had ranked them here (as in eval)
 GEN_RESERVE_S = 0.035  # time left after generating (a step may overrun ~10 ms), for scoring and replying
 GEN_MIN_S = 0.01      # do not start generating with less time than this
 GEN_BEAM = 4          # generation hypotheses kept per position in the pinyin
 GEN_LATTICES = 4      # contexts (windows) whose generation state is kept
+TRACE_ID = re.compile(r"[0-9a-f-]{36}:[1-9][0-9]{0,9}\Z")
 
 
 def rime_first_of(ranks: list[int], notes: list[str]) -> int:
@@ -81,14 +86,15 @@ class Service:
     """Answers requests, logs every decision, frees the GPU when idle and reloads on demand."""
 
     def __init__(self, load, beta: float, ctx_chars: int, idle_s: float, log_text: bool,
-                 cache_size: int = 4096):
+                 cache_size: int = 4096, generation_policy: str = "off"):
         self.load, self.beta, self.ctx_chars, self.idle_s = load, beta, ctx_chars, idle_s
         self.log_text = log_text
         self.scorer: Scorer | None = None
         self.loading: asyncio.Future | None = None
         self.last_used = time.monotonic()
-        self.cache: OrderedDict[str, tuple[str, list[float] | None]] = OrderedDict()
+        self.cache: OrderedDict[str, tuple[str, list[float], dict | None]] = OrderedDict()
         self.cache_size = cache_size
+        self.generation_policy = generation_policy
         self.recent: deque[dict] = deque(maxlen=64)  # decisions, for attributing commits
         self.lattices: OrderedDict[str, Lattice] = OrderedDict()  # incremental generation, per context
         self.last_lattice: Lattice | None = None
@@ -179,7 +185,7 @@ class Service:
             return "ERR bad rank"
         return deadline, inp, ctx, entries, gen
 
-    def answer(self, line: str) -> str:
+    def answer(self, line: str, trace: str | None = None) -> str:
         self.last_used = time.monotonic()
         parsed = self.parse(line)
         if isinstance(parsed, str):
@@ -199,13 +205,15 @@ class Service:
             return "ERR late"
 
         key = "\t".join(([f"G{gen[0]:g},{gen[1]:g}", inp] if gen else []) + [ctx]
-                        + [f"{r}\t{p}\t{c}" for r, p, _, c in entries])
+                        + [f"{r}\t{p}\t{note}\t{c}" for r, p, note, c in entries])
         cached = key in self.cache
         gen_log = None
         if cached:
             self.cache.move_to_end(key)
             self.hits += 1
-            reply, lm = self.cache[key]
+            reply, lm, gen_log = self.cache[key]
+            if gen_log is not None:
+                gen_log = dict(gen_log, ms=0.0)
             ms = 0.0
         else:
             if self.scorer is None:
@@ -230,14 +238,12 @@ class Service:
             if gen:
                 if extra:  # the best few generated ones, sorted together with Rime's own candidates
                     penalty, most = gen
-                    best = sorted(range(len(cands), len(cands) + len(extra)), key=lambda i: -lm[i])[:most]
-                    joint = sorted([(s[i], 1, i) for i in own]
-                                   + [(lm[i] - self.beta * math.log1p(GEN_RANK) - penalty, 0, i) for i in best],
-                                   reverse=True)  # on a tie Rime's own goes first
-                    shown = [(p, extra[i - len(cands)]) for p, (_, is_own, i) in enumerate(joint) if not is_own]
-                    gen_status = " ".join(f"{p}:{t}" for p, t in shown)
+                    shown = joint_generated([s[i] for i in own], lm[len(cands):], self.beta, penalty,
+                                            most, len(inp.replace("'", "")), self.generation_policy)
+                    gen_status = " ".join(f"{p}:{extra[i]}" for p, i in shown)
                     gen_log = {"cands": [self.text(c) for c in extra], "lm": [round(x, 2) for x in lm[len(cands):]],
-                               "shown": [p for p, _ in shown], "ms": round(gen_ms, 1)}
+                               "shown": [p for p, _ in shown], "shown_indices": [i for _, i in shown],
+                               "penalty": penalty, "ms": round(gen_ms, 1)}
                 else:
                     gen_log = {"status": gen_status or "nothing new", "ms": round(gen_ms, 1)}
                 reply += f"\t{margin}\t{gen_status}"
@@ -251,7 +257,7 @@ class Service:
                 logger.info("slow request {:.0f}ms ({:.0f}ms generating): {} candidates, {} context chars, context {}",
                             ms, gen_ms, len(cands), len(ctx), "cached" if warm else "new")
             if not reply.endswith("\tlate"):  # out of time this once; may make it next time
-                self.cache[key] = (reply, lm)
+                self.cache[key] = (reply, lm, gen_log)
                 if len(self.cache) > self.cache_size:
                     self.cache.popitem(last=False)
             if self.n % 500 == 0:
@@ -267,16 +273,18 @@ class Service:
             self.missed += 1  # answered, but the client had already given up and kept Rime's order
         notes = [e[2] for e in entries]
         rime_first = rime_first_of(ranks, notes)
-        self.recent.append({"t": time.monotonic(), "cands": cands, "ranks": ranks, "notes": notes,
-                            "order": order, "used": slack is None or slack >= 0, "gens": gens})
+        self.recent.append({"t": time.monotonic(), "input": inp, "cands": cands, "ranks": ranks, "notes": notes,
+                            "order": order, "used": slack is None or slack >= 0, "gens": gens, "trace": trace})
         self.record("decision", input=self.text(inp), ctx=self.text(ctx),
                     cands=[{"text": self.text(c), "rime_rank": r, "penalty": p, "note": self.text(n),
                             "lm": None if lm is None else round(lm[i], 2)}
                            for i, (r, p, n, c) in enumerate(entries)],
                     order=order, changed=order[0] != rime_first or 0 in gens.values(), cache=cached,
                     ms=round(ms, 1), margin=float(fields[1]) if len(fields) > 1 and fields[1] else None,
-                    **({"generated": gen_log} if gen_log else {}),
-                    slack_ms=slack, used=slack is None or slack >= 0)
+                     **({"generated": gen_log} if gen_log else {}),
+                     **({"trace": trace} if trace else {}),
+                     policy=self.generation_policy, generation_requested=gen is not None,
+                     slack_ms=slack, used=slack is None or slack >= 0)
         return reply
 
     def generated(self, inp: str, ctx: str, cands: list[str], deadline: float | None) -> tuple[list[str], str, float]:
@@ -307,7 +315,7 @@ class Service:
         if lat is not None and self.scorer is not None:
             lat.pending()
 
-    def predict(self, line: str) -> str:
+    def predict(self, line: str, trace: str | None = None) -> str:
         """AIPP: what may come next after the context."""
         self.last_used = time.monotonic()
         f = line.rstrip("\n").split("\t")
@@ -333,24 +341,41 @@ class Service:
         slack = round(deadline - time.monotonic() * 1000, 1)
         self.recent.append({"t": time.monotonic(), "cands": cands, "ranks": list(range(len(cands))),
                             "notes": [""] * len(cands), "order": list(range(len(cands))), "used": slack >= 0,
-                            "gens": {}, "kind": "prediction"})
+                            "gens": {}, "kind": "prediction", "trace": trace})
         self.record("prediction", ctx=self.text(ctx), cands=[self.text(c) for c in cands], ms=round(ms, 1),
-                    slack_ms=slack, used=slack >= 0)
+                    slack_ms=slack, used=slack >= 0, **({"trace": trace} if trace else {}))
         return "\t".join(cands)
 
     def commit(self, line: str) -> None:
         """Attribute a committed text to the latest decision that offered it."""
         f = line.rstrip("\n").split("\t")
-        if len(f) != 3:
+        if len(f) not in (3, 5, 6):
             return
         keys, text = f[1], f[2]
+        traced = len(f) == 6
+        trace = f[5] if traced and TRACE_ID.fullmatch(f[5]) else None
+        selection = None
+        if len(f) >= 5 and f[3] in ("rime", "correction", "generated", "prediction"):
+            try:
+                position = int(f[4])
+            except ValueError:
+                position = -1
+            if position >= 0:
+                selection = {"source": f[3], "index": position}
         match = None
         now = time.monotonic()
-        for d in reversed(self.recent):
+        recent = () if traced and (trace is None or selection is None) else reversed(self.recent)
+        for d in recent:
             if now - d["t"] > MATCH_WINDOW_S:
                 break
+            if traced and d.get("trace") != trace:
+                continue
+            if not traced and d.get("trace"):
+                continue
             if (d.get("kind") == "prediction") != (keys == ""):
                 continue  # a prediction is picked with nothing typed; anything typed went through a decision
+            if d.get("input") and d["input"] != keys:
+                continue  # AIP3/4 know the keys; AIP1/2 have no input field.
             if d["used"] and (text in d["cands"] or text in d["gens"]):
                 if d.get("kind") == "prediction":
                     match = {"prediction": True, "ai_pos": d["cands"].index(text),
@@ -372,6 +397,11 @@ class Service:
                 match.update(changed=d["order"][0] != rime_first or 0 in d["gens"].values(),
                              age_ms=round((now - d["t"]) * 1000))
                 break
+        if traced and match:
+            source = ("prediction" if match.get("prediction") else "generated" if match.get("generated")
+                      else "correction" if match.get("correction") else "rime")
+            if selection["source"] != source:
+                match = None
         c = self.commits
         if match and match.get("prediction"):
             c["predicted"] += 1
@@ -386,7 +416,17 @@ class Service:
                             c["rime_first"] / c["matched"], c["changed"] / c["matched"])
         else:
             c["unmatched"] += 1
-        self.record("commit", keys=self.text(keys), text=self.text(text), decision=match)
+        self.record("commit", keys=self.text(keys), text=self.text(text), decision=match,
+                    **({"selection": selection} if selection else {}),
+                    **({"trace": trace, "attribution": "trace" if match else "unknown"} if traced else {}))
+
+    def request(self, text: str) -> str:
+        trace = None
+        if text.startswith("AIPT\t"):
+            trace, sep, text = text[5:].partition("\t")
+            if not sep or not TRACE_ID.fullmatch(trace) or not text.startswith(("AIP3\t", "AIP4\t", "AIPP\t")):
+                return "ERR bad request"
+        return self.predict(text, trace) if text.startswith("AIPP\t") else self.answer(text, trace)
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -395,8 +435,7 @@ class Service:
                 self.commit(line.decode("utf-8", "replace"))
             elif line:
                 try:
-                    text = line.decode("utf-8", "replace")
-                    reply = self.predict(text) if text.startswith("AIPP\t") else self.answer(text)
+                    reply = self.request(line.decode("utf-8", "replace"))
                 except Exception as e:  # keep serving; the client falls back to Rime's order
                     logger.exception("scoring failed")
                     self.record("error", error=f"{type(e).__name__}: {e}")
@@ -451,8 +490,10 @@ async def serve(args: argparse.Namespace) -> None:
         logger.info("model {} on {} loaded in {:.1f}s", Path(args.model).name, device, time.perf_counter() - t)
         return scorer
 
-    service = Service(load, args.beta, args.context_chars, args.idle_unload_min * 60, args.log_text)
-    service.record("service", what="start", model=Path(args.model).name, beta=args.beta, log_text=args.log_text)
+    service = Service(load, args.beta, args.context_chars, args.idle_unload_min * 60, args.log_text,
+                      generation_policy=args.generation_policy)
+    service.record("service", what="start", model=Path(args.model).name, beta=args.beta, log_text=args.log_text,
+                   policy=args.generation_policy, idle_unload_min=args.idle_unload_min)
     service.ensure_loaded()
     idle_task = asyncio.create_task(service.unload_when_idle())
     sock = Path(args.socket)
@@ -486,6 +527,8 @@ def main() -> None:
     p.add_argument("--context-chars", type=int, default=32)
     p.add_argument("--idle-unload-min", type=float, default=30,
                    help="free the GPU after this many idle minutes (0 = never); reloads on the next request")
+    p.add_argument("--generation-policy", choices=POLICIES, default="off",
+                   help="optional display filter for generated candidates; off keeps existing behavior")
     p.add_argument("--log-dir", type=Path, default=state / "aipinyin")
     p.add_argument("--log-text", action=argparse.BooleanOptionalAction, default=True,
                    help="write context, candidates and committed text to the decision log (else only lengths)")

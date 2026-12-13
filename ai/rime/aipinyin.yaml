@@ -12,6 +12,7 @@ patch:
     context_chars: 32    # 发给模型的上文字数
     timeout_ms: 80       # 超时后保持 Rime 原顺序
     idle_reset_s: 300    # 停止打字多久后清空上文
+    log_selected_candidate: false # 可选诊断：记录实际来源、索引和短期请求标识；需新服务
     # 错字纠正：对输入做一处修改（漏/多/相邻键/颠倒一个字母），能切成标准音节的变体交给 Rime 查首选，
     # 再由模型和原候选一起打分。两档（在真实打字历史上调出，见 ai/README.md）：
     #   扣 correction_penalty 后仍排进前 correction_show 位 → 显示在第 2 位
@@ -34,6 +35,7 @@ patch:
     # 联想：用空格或数字键上屏、且以汉字结尾时，显示模型猜的接下来 5 个词。按 1–5 选、空格选第 1 个
     # （选后接着联想，最多连续 predict_max_chain 次）；Esc 关掉；其他任何键先关掉联想、再照常起作用。
     predict: true
+    predict_max_candidates: 5   # 试用可设 3：在表情、繁简等过滤之后只保留 3 个可选项
     predict_space_selects: true  # false：空格不选联想词，而是关掉联想、照常输入空格
     predict_timeout_ms: 50       # 超时就不显示联想
     predict_max_chain: 3

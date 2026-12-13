@@ -2,7 +2,9 @@
 // usage: rime_keys <user_dir> <schema_id> < script.txt
 // Each line is "context \t keys"; the context goes into the "aipinyin_context" property. Keys are
 // separated by spaces: {space} {Return} {Escape} {BackSpace} {comma} {period} {Shift_L} are single
-// keys, anything else is typed character by character. After each group it prints
+// keys; {Click1}...{Click9} select on the current page through librime's frontend API.
+// {Session1} and {Session2} switch between two independent Rime sessions for this line.
+// Anything else is typed character by character. After each group it prints
 //   group \t handled=<1/0 per key: 0 = Rime let it through to the application> \t commit=<text>
 //   \t cands=<first 6, '|'-separated> \t ms=<time for the group, including fetching the candidates>
 // and an empty line after each script line. RIME_KEYS_COMMENTS: each candidate followed by its comment.
@@ -41,8 +43,8 @@ int main(int argc, char** argv) {
   api->setup(&traits);
   api->initialize(&traits);
   if (api->start_maintenance(True)) api->join_maintenance_thread();
-  RimeSessionId s = api->create_session();
-  if (!api->select_schema(s, argv[2])) {
+  RimeSessionId sessions[2] = {api->create_session(), 0};
+  if (!api->select_schema(sessions[0], argv[2])) {
     fprintf(stderr, "select_schema failed\n");
     return 1;
   }
@@ -53,14 +55,32 @@ int main(int argc, char** argv) {
     char* keys = strchr(line, '\t');
     if (!keys) continue;
     *keys++ = 0;
-    api->clear_composition(s);
-    api->set_property(s, "aipinyin_context", line);
+    RimeSessionId s = sessions[0];
+    for (int i = 0; i < 2; ++i) {
+      if (sessions[i]) {
+        api->clear_composition(sessions[i]);
+        api->set_property(sessions[i], "aipinyin_context", line);
+      }
+    }
     for (char* group = strtok(keys, " "); group; group = strtok(NULL, " ")) {
       char handled[256] = "";
       size_t n = strlen(group);
       struct timespec t0, t1;
       clock_gettime(CLOCK_MONOTONIC, &t0);
-      if (group[0] == '{' && group[n - 1] == '}') {
+      if (!strcmp(group, "{Session1}") || !strcmp(group, "{Session2}")) {
+        int i = group[8] - '1';
+        if (!sessions[i]) {
+          sessions[i] = api->create_session();
+          if (!api->select_schema(sessions[i], argv[2])) {
+            fprintf(stderr, "select_schema failed for session %d\n", i + 1);
+            return 1;
+          }
+          api->set_property(sessions[i], "aipinyin_context", line);
+        }
+        s = sessions[i];
+      } else if (n == 8 && !strncmp(group, "{Click", 6) && group[6] >= '1' && group[6] <= '9' && group[7] == '}') {
+        strcat(handled, api->select_candidate_on_current_page(s, group[6] - '1') ? "1" : "0");
+      } else if (group[0] == '{' && group[n - 1] == '}') {
         group[n - 1] = 0;
         int code = keycode(group + 1);
         group[n - 1] = '}';
@@ -96,7 +116,8 @@ int main(int argc, char** argv) {
     }
     putchar('\n');
   }
-  api->destroy_session(s);
+  for (int i = 0; i < 2; ++i)
+    if (sessions[i]) api->destroy_session(sessions[i]);
   api->finalize();
   return 0;
 }

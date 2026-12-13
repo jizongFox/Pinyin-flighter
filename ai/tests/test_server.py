@@ -103,12 +103,15 @@ def main() -> None:
 
         # AIP4: generation
         park = "今天天气很好，我们一起去公园"
-        r = send(sock, f"AIP4\t{dl:.0f}\tsanbu\t2\t2\t{park}\t0\t0\t\t三部")
+        request = f"AIP4\t{dl:.0f}\tsanbu\t2\t2\t{park}\t0\t0\t\t三部"
+        r = send(sock, request)
         f = r.split("\t")
         gens = dict(g.split(":")[::-1] for g in f[2].split()) if len(f) == 3 else {}
         check("AIP4 generates what Rime did not offer, sorted with it", f[0] == "0" and gens.get("散步") == "0"
               and 1 <= len(gens) <= 2 and sorted(map(int, gens.values())) in ([0], [0, 1], [0, 2]), r)
+        check("cached AIP4 reply is identical", send(sock, request) == r)
         send(sock, "AIPC\tsanbu\t散步", reply=False)
+        send(sock, "AIPC\tqita\t散步", reply=False)
         r = send(sock, f"AIP4\t{dl:.0f}\tsanbu\t2\t2\t{park}\t0\t0\t\t散步\t1\t0\t\t三部")
         check("AIP4 does not repeat Rime's candidates", r.split("\t")[0] == "0 1" and ":散步" not in r, r)
         r = send(sock, f"AIP4\t{time.monotonic() * 1000 + 40:.0f}\tsanbu\t2\t2\t我们去公园\t0\t0\t\t三部")
@@ -137,13 +140,17 @@ def main() -> None:
         check("AIP4 bad penalty / max rejected", send(sock, f"AIP4\t{dl:.0f}\tsanbu\tx\t2\tctx\t0\t0\t\t三部") == "ERR bad penalty"
               and send(sock, f"AIP4\t{dl:.0f}\tsanbu\t2\t1.5\tctx\t0\t0\t\t三部") == "ERR bad penalty")
         wait_for(lambda: find(log_dir, lambda r: r["event"] == "commit" and r["text"] == "散步"), 10)
-        c = find(log_dir, lambda r: r["event"] == "commit" and r["text"] == "散步")
+        c = find(log_dir, lambda r: r["event"] == "commit" and r["text"] == "散步" and r["keys"] == "sanbu")
         check("commit of a generated candidate attributed", c is not None and (c["decision"] or {}).get("generated"),
               json.dumps(c, ensure_ascii=False))
         d = find(log_dir, lambda r: r["event"] == "decision" and r.get("input") == "sanbu"
                  and [c["text"] for c in r["cands"]] == ["三部"] and "cands" in r.get("generated", {}))
         check("AIP4 decision logs the generated candidates", d is not None and "散步" in d["generated"]["cands"]
               and 0 in d["generated"]["shown"], json.dumps(d, ensure_ascii=False)[:200] if d else "")
+        check("cached AIP4 record keeps exact candidate indices", d["cache"] and d["generated"]["ms"] == 0
+              and d["generated"]["cands"][d["generated"]["shown_indices"][0]] == "散步")
+        other = find(log_dir, lambda r: r["event"] == "commit" and r["keys"] == "qita")
+        check("known input must match the commit keys", other is not None and other["decision"] is None)
 
         # decision log
         check("log dir is private (0700)", wait_for(lambda: (log_dir / "decisions.jsonl").exists(), 10)
@@ -189,13 +196,17 @@ def main() -> None:
     srv = Server("--no-log-text")
     try:
         send(srv.sock, "AIP1\t我在研究量化交易的\t0\t栋梁\t1\t动量")
-        send(srv.sock, "AIPC\tdongliang\t动量", reply=False)
+        send(srv.sock, "AIPC\tdongliang\t动量\trime\t0", reply=False)
         wait_for(lambda: find(srv.log_dir, lambda r: r["event"] == "commit"), 10)
     finally:
         srv.stop()
     raw = (srv.log_dir / "decisions.jsonl").read_text(encoding="utf-8")
     check("--no-log-text: no text in the log", all(w not in raw for w in ("量化", "栋梁", "动量", "dongliang")),
           f"{len(raw.splitlines())} records")
+    commit = find(srv.log_dir, lambda r: r["event"] == "commit")
+    check("--no-log-text retains source and index only", commit is not None
+          and commit.get("selection") == {"source": "rime", "index": 0}
+          and isinstance(commit["text"], int) and isinstance(commit["keys"], int))
 
 
 if __name__ == "__main__":
