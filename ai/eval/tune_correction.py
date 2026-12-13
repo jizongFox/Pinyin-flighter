@@ -120,7 +120,7 @@ def shown(x: dict, g: float, gf: float) -> list[str]:
     return out[:2]
 
 
-def shown2(x: dict, g1: float, g2: float, sound: float) -> list[str]:
+def shown2(x: dict, g1: float, g2: float, sound: float, min_margin: float = -math.inf) -> list[str]:
     """Two-tier rule: a correction goes first if it still wins after penalty g1, else second if it
     still ranks in the first two after penalty g2 (sound confusions pay `sound` times the penalty)."""
     plain, dec = x["plain"], x["dec"]
@@ -152,7 +152,7 @@ def shown2(x: dict, g1: float, g2: float, sound: float) -> list[str]:
             out.insert(min(1, len(out)), text)
         elif pos == 1 and margin > g1 - g2:
             out.insert(slots[0], text)
-        elif pos <= SHOW:
+        elif pos <= SHOW and round(margin, 2) >= min_margin:
             k = max(pos, 2) - 1
             out.insert(slots[k] if k < len(slots) else slots[-1] + 1, text)
     return out[:2]

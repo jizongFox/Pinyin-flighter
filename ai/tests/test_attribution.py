@@ -70,10 +70,92 @@ class AttributionTest(unittest.IsolatedAsyncioTestCase):
     def events(self, event):
         return [r for _, r in self.rows if r["event"] == event]
 
+    async def test_focused_dialogue_requires_matching_draft(self):
+        calls = []
+
+        class Predictor:
+            @staticmethod
+            def predict(ctx, *, deadline):
+                calls.append(ctx)
+                return ['亮度', '曝光'] if '照片' in ctx else ['方向', '位置']
+
+        self.service.scorer.generator = Predictor()
+        config = self.rime / 'aipinyin.yaml'
+        config.write_text(config.read_text().replace('predict: false', 'predict: true'))
+        from unittest.mock import Mock
+        self.service.dialogue = Mock()
+        self.service.dialogue.read.side_effect = [(('照片太暗', '我想调'), 'matched'),
+                                                  (('照片太暗', '不一致'), 'matched'), (None, 'no_message')]
+        out = await self.enter('我想调\tyixia {space} {Escape} yixia {space} {Escape} yixia {space}\n')
+        self.assertIn('commit=一下\tcands=亮度|', out)
+        self.assertEqual([c for c in calls if '照片' in c], ['对方：照片太暗 我：我想调一下'])
+        self.assertEqual(['照片' in c for c in calls], [True, False, False])
+        self.assertNotIn('照片', str(self.rows))
+        self.assertEqual(self.events('prediction')[0]['cands'], [2, 2])
+
+        def fail(ctx, *, deadline):
+            self.service.scorer.prefixes[ctx] = True
+            raise RuntimeError(ctx)
+
+        self.service.scorer.generator.predict = fail
+        self.service.dialogue.read.side_effect = [(('照片', '测试'), 'matched')]
+        self.service.commit('AIPC\tceshi\t测试')
+        self.assertEqual(self.service.request('AIPP\t9999999999999\t测试'), 'ERR prediction')
+        self.assertNotIn('照片', str(self.rows))
+        self.assertFalse(self.service.scorer.prefixes)
+
+    async def test_weak_correction_threshold(self):
+        class CorrectionScores:
+            prefixes = {}
+            margin = -11
+
+            def ranked(self, _ctx, cands, ranks, _beta, penalties):
+                scores = [-50.0] * len(cands)
+                scores[0] = -5.0
+                if '最后' in cands:
+                    i = cands.index('最后')
+                    scores[i] = scores[0] + self.margin + penalties[i]
+                order = sorted(range(len(cands)), key=lambda j: penalties[j] - scores[j])
+                return order, scores
+
+        scorer = self.service.scorer = CorrectionScores()
+        config = self.rime / 'aipinyin.yaml'
+        config.write_text(config.read_text().replace('correction: false', 'correction: true')
+                          .replace('# correction_min_margin: -10', 'correction_min_margin: -10'))
+        for margin, context in [(-11, '我们讨论到'), (-10, '我们坚持到')]:
+            scorer.margin = margin
+            out = await self.enter(f'{context}\tzuohou\n')
+            decision = self.events('decision')[-1]
+            self.assertEqual(decision['margin'], margin)
+            self.assertIn('cands=左后|', out)
+            self.assertEqual('cands=左后|最后|' in out, margin == -10, out)
+
+    async def test_prefix_completion(self):
+        class Predictor:
+            @staticmethod
+            def predict(_ctx, *, deadline):
+                return ['的', '公司', '会议', '公园']
+
+        self.service.scorer.generator = Predictor()
+        config = self.rime / 'aipinyin.yaml'
+        config.write_text(config.read_text().replace('predict: false', 'predict: true')
+                          .replace('predict_complete: false', 'predict_complete: true'))
+        out = await self.enter('明天\tkaihui {space} go {Click3}\n')
+        self.assertIn('{Click3}\thandled=1\tcommit=公司', out)
+        self.assertEqual(self.events('commit')[-1]['selection'], {'source': 'completion', 'index': 2})
+        self.assertIsNone(self.events('commit')[-1]['decision'])
+        dismissed = await self.enter('明天\tkaihui {space} {Escape} go\n')
+        self.assertNotIn('公司', dismissed.split('{Escape}')[-1])
+        result = await self.enter('明天\tkaihui {space} go {Escape} go\n')
+        self.assertNotIn('公司', result.split('{Escape}')[-1])
+        numeric = await self.enter('明天\tkaihui {space} go 3\n')
+        self.assertIn('3\thandled=1\tcommit=公司', numeric)
+        self.assertNotIn('公园', numeric.split('go\t')[-1].split('\n')[0])
+
     async def test_mouse_selects_prediction_from_its_own_request(self):
         class Predictor:
             @staticmethod
-            def predict(_ctx):
+            def predict(_ctx, *, deadline):
                 return ["预告", "提示"]
 
         self.service.scorer.generator = Predictor()

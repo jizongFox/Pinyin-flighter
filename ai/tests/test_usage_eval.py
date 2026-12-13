@@ -9,11 +9,15 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "eval"))
 from usage_eval import idle_runs, load_window, main, simulate_idle  # noqa: E402
 from usage_replay import attribute, build_menu, filter_menu, memory_replay, metrics  # noqa: E402
 from generation_policy import joint_generated  # noqa: E402
+from typo_profile import learn, load_profile, signature  # noqa: E402
+from typo_eval_profile import replay  # noqa: E402
+from typing_replay import manual_edit  # noqa: E402
 
 START = datetime(2026, 12, 6)
 
@@ -36,6 +40,67 @@ def picked(keys, text, **match):
 
 
 class UsageTest(unittest.TestCase):
+    def test_initial_swap_replay_protects_short_input_and_checks_phrase_prefix(self):
+        d = dict(input='mzy', order=[1, 0], margin=6, cands=[
+            dict(text='满足于', rime_rank=0, lm=-12, note=''),
+            dict(text='怎么样', rime_rank=0, lm=-6, note='zmy', penalty=0)])
+        self.assertEqual([c.text for c in build_menu(d, 3)], ['满足于', '怎么样'])
+        d['margin'] = 2.9
+        self.assertEqual([c.text for c in build_menu(d, 3)], ['满足于'])
+        d.update(input='nijuedemzy', margin=6)
+        d['cands'][0]['text'] = '你觉得满足于'
+        d['cands'][1].update(text='你觉得怎么样', note='nijuedezmy')
+        self.assertEqual(build_menu(d, 3)[0].text, '你觉得怎么样')
+        d['cands'][1]['text'] = '您觉得怎么样'
+        self.assertEqual(build_menu(d, 3)[0].text, '你觉得满足于')
+
+    def test_manual_evidence_requires_an_independent_selected_edit(self):
+        sample = SimpleNamespace(keys='zuihou', target='最后', time=START, context='上文')
+        branch = dict(input='zuohou', cands=[dict(text='最后', note='zuihou')])
+        history = [(START, branch), (START, dict(input='zuihou'))]
+        edit = manual_edit(sample, history)
+        self.assertEqual(edit, ('zuohou', 'zuihou'))
+        self.assertFalse(learn([], [edit]))
+        chosen = SimpleNamespace(source='correction', keys='zuojin', correction='zuijin')
+        self.assertEqual(learn([chosen], [edit]), {'o>i'})
+        branch['input'] = 'zuiho'
+        self.assertIsNone(manual_edit(sample, history))
+        branch.update(input='zuohou', cands=[dict(text='最后', note='')])
+        self.assertIsNone(manual_edit(sample, history))
+
+    def test_edit_direction_and_invalid_edits(self):
+        self.assertEqual(signature('wanshan', 'wanshang'), '+g')
+        self.assertEqual(signature('wanshang', 'wanshan'), '-g')
+        self.assertEqual(signature('zuohou', 'zuihou'), 'o>i')
+        self.assertEqual(signature('nhiao', 'nihao'), '~hi')
+        for variant in ('nihao', 'n', 'nhiao1', 'nihouu', ''):
+            self.assertIsNone(signature('nihao', variant))
+
+    def test_profile_needs_distinct_inputs_and_only_moves_matching_correction(self):
+        def selected(keys):
+            raw = candidates()
+            raw[1].update(note=keys + 'g', rime_rank=0, penalty=8)
+            samples, _, _ = attribute([decision(keys, cands=raw), picked(keys, '乙词', correction=keys + 'g')])
+            return samples[0]
+
+        first = selected('wanshan')
+        self.assertFalse(learn([first, first]))
+        profile = learn([first, selected('beijin')])
+        self.assertEqual(profile, {'+g'})
+        raw = candidates() + [dict(text='丙词', rime_rank=0, lm=-3, note='wanshang', penalty=8)]
+        raw[1]['lm'] = -7.2
+        d = dict(cands=raw, order=[0, 1, 2], ctx='上文', margin=-9)
+        self.assertFalse(any(c and c.source == 'correction' for c in build_menu(d, 3)))
+        self.assertEqual([c.text for c in replay(first, d, 3, profile) if c], ['甲词', '丙词', '乙词'])
+        self.assertEqual(raw[2]['penalty'], 8)
+
+    def test_profile_rejects_whole_keys(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'profile.json'
+            path.write_text('["nihao"]')
+            with self.assertRaises(ValueError):
+                load_profile(path)
+
     def test_rotation_dedup_and_summary_privacy(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

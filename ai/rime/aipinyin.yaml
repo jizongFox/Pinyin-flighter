@@ -20,8 +20,10 @@ patch:
     correction: true
     correction_penalty: 8
     correction_first_margin: 4
+    # correction_min_margin: -10  # 可选，纠错得分落后原候选超过 10 分时不显示
     # correction_penalty_fuzzy:  # zh/z、-ng/-n 类变体单独的扣分；不设则同 correction_penalty（试过减半，误纠更多）
-    correction_min_len: 4        # 输入少于这么多字母时不纠错
+    correction_min_len: 4        # 普通纠错的最短输入
+    swap_initials: true          # 末尾三个简拼字母按反时尝试相邻换位，支持混合全拼
     max_corrections: 8           # 最多交给模型的纠错候选数
     correction_budget_ms: 15     # 生成和查询变体的时间上限
     correction_show: 2           # 纠错候选排进前几位才显示
@@ -35,6 +37,7 @@ patch:
     # 联想：用空格或数字键上屏、且以汉字结尾时，显示模型猜的接下来 5 个词。按 1–5 选、空格选第 1 个
     # （选后接着联想，最多连续 predict_max_chain 次）；Esc 关掉；其他任何键先关掉联想、再照常起作用。
     predict: true
+    predict_complete: false    # 输入 2–3 个字母后，在第 3 位提示匹配的上轮联想，需新版服务
     predict_max_candidates: 5   # 试用可设 3：在表情、繁简等过滤之后只保留 3 个可选项
     predict_space_selects: true  # false：空格不选联想词，而是关掉联想、照常输入空格
     predict_timeout_ms: 50       # 超时就不显示联想

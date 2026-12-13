@@ -16,7 +16,7 @@ Protocol (one message per connection, UTF-8, tab-separated, newline-terminated):
             The reply always has three fields: <order> \t <margin or empty> \t <gen>, gen = space-
             separated "<position>:<text>", position counted in that joint list of Rime's own
             candidates and the generated ones (0 = first); or "late" (no time to generate); or empty
-   trace : AIPT \t <temporary request id> \t <AIP3/AIP4/AIPP request> (opt-in; same reply)
+   trace : AIPT \t <temporary request id> \t <AIP3/AIP4/AIPP/AIPY request> (opt-in; same reply)
    commit : AIPC \t <keys typed> \t <committed text> [\t <selected source> \t <selected index>
                                                       [\t <request id or empty>]]
             With the request-id field present, there is no heuristic fallback. No reply.
@@ -42,6 +42,8 @@ import math
 import os
 import re
 import signal
+import socket
+import subprocess
 import sys
 import time
 from collections import OrderedDict, deque
@@ -53,8 +55,10 @@ from loguru import logger
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from generator import Generator, Lattice  # noqa: E402
+from completion import spelling  # noqa: E402
 from generation_policy import GEN_RANK, POLICIES, joint_generated  # noqa: E402
 from scorer import Scorer  # noqa: E402
+from typo_profile import adjusted_penalty, load_profile  # noqa: E402
 
 AI = Path(__file__).resolve().parent.parent
 MATCH_WINDOW_S = 30  # a commit is attributed to a decision made at most this long before
@@ -82,22 +86,64 @@ def setup_logging(log_dir: Path, rotation: str = "20 MB", retention: str = "14 d
                compression="gz")
 
 
+class DialogueReader:
+    """One private channel to the system Python AT-SPI reader. Never reuse an old reply."""
+
+    def __init__(self, apps):
+        self.sock, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        self.sock.setblocking(False)
+        self.sequence = 0
+        with child:
+            self.proc = subprocess.Popen(['/usr/bin/python3', '-B', str(AI / 'server/dialogue.py'),
+                                          str(child.fileno()), *apps], pass_fds=(child.fileno(),))
+
+    def read(self):
+        self.sequence += 1
+        token = str(self.sequence).encode()
+        try:
+            self.sock.setblocking(False)
+            self.sock.send(token)
+            end = time.monotonic() + 0.010
+            while time.monotonic() < end:
+                self.sock.settimeout(max(0, end - time.monotonic()))
+                reply = self.sock.recv(2048)
+                if not reply:
+                    break
+                key, _, data = reply.partition(b' ')
+                if key == token:
+                    pair = json.loads(data)
+                    return (pair, 'matched' if pair else 'no_message')
+        except (OSError, ValueError):
+            pass
+        return None, 'unavailable'
+
+    def close(self):
+        self.sock.close()
+        if self.proc.poll() is None:
+            self.proc.terminate()
+        self.proc.wait()
+
+
 class Service:
     """Answers requests, logs every decision, frees the GPU when idle and reloads on demand."""
 
     def __init__(self, load, beta: float, ctx_chars: int, idle_s: float, log_text: bool,
-                 cache_size: int = 4096, generation_policy: str = "off"):
+                 cache_size: int = 4096, generation_policy: str = "off", correction_profile=frozenset()):
         self.load, self.beta, self.ctx_chars, self.idle_s = load, beta, ctx_chars, idle_s
         self.log_text = log_text
+        self.dialogue = None
+        self.last_commit = None
         self.scorer: Scorer | None = None
         self.loading: asyncio.Future | None = None
         self.last_used = time.monotonic()
         self.cache: OrderedDict[str, tuple[str, list[float], dict | None]] = OrderedDict()
         self.cache_size = cache_size
         self.generation_policy = generation_policy
+        self.correction_profile = correction_profile
         self.recent: deque[dict] = deque(maxlen=64)  # decisions, for attributing commits
         self.lattices: OrderedDict[str, Lattice] = OrderedDict()  # incremental generation, per context
         self.last_lattice: Lattice | None = None
+        self.pending_timer: asyncio.TimerHandle | None = None
         self.n = self.hits = self.late = self.missed = 0
         self.ms = 0.0
         self.commits = {"matched": 0, "unmatched": 0, "ai_first": 0, "rime_first": 0, "changed": 0, "predicted": 0}
@@ -191,6 +237,9 @@ class Service:
         if isinstance(parsed, str):
             return parsed
         deadline, inp, ctx, entries, gen = parsed
+        if self.correction_profile:
+            entries = [(r, adjusted_penalty(self.correction_profile, inp, note, p), note, c)
+                       for r, p, note, c in entries]
         ctx = ctx[-self.ctx_chars:]
         ranks = [e[0] for e in entries]
         penalties = [e[1] for e in entries]
@@ -284,6 +333,7 @@ class Service:
                      **({"generated": gen_log} if gen_log else {}),
                      **({"trace": trace} if trace else {}),
                      policy=self.generation_policy, generation_requested=gen is not None,
+                     **({"personalized": True} if self.correction_profile else {}),
                      slack_ms=slack, used=slack is None or slack >= 0)
         return reply
 
@@ -311,9 +361,14 @@ class Service:
 
     def after_reply(self) -> None:
         """Between keys: run the newest hypotheses through the model, so the next key needs only a lookup."""
+        self.pending_timer = None
         lat, self.last_lattice = self.last_lattice, None
         if lat is not None and self.scorer is not None:
-            lat.pending()
+            try:
+                lat.pending()
+            except Exception as e:
+                logger.exception("generation after the reply failed")
+                self.record("error", error=f"after reply: {type(e).__name__}: {e}")
 
     def predict(self, line: str, trace: str | None = None) -> str:
         """AIPP: what may come next after the context."""
@@ -336,15 +391,43 @@ class Service:
             self.record("skipped", reason="model loading", what="predict", ctx=self.text(ctx))
             return "ERR loading"
         t = time.perf_counter()
-        cands = gen.predict(ctx) if ctx else []
+        peer = ''
+        reason = 'no_commit'
+        last, self.last_commit = self.last_commit, None
+        if self.dialogue and last and time.monotonic() - last[0] < 0.1 and ctx.endswith(last[1]) and last[1]:
+            pair, reason = self.dialogue.read()
+            if pair:
+                message, draft = pair
+                # Many frontends apply the commit only after the key event returns.
+                if draft.endswith(last[1]) and ctx.endswith(draft):
+                    peer = message
+                elif ctx.endswith((draft + last[1])[-self.ctx_chars:]):
+                    peer, draft = message, draft + last[1]
+                if peer:
+                    ctx = f'对方：{peer[-64:]} 我：{draft[-self.ctx_chars:]}'
+                else:
+                    reason = 'draft_mismatch'
+        try:
+            cands = gen.predict(ctx, deadline=deadline / 1000) if ctx else []
+            reply = '\t'.join(f'{word}:{spelling(word)}' for word in cands) if f[0] == 'AIPY' else '\t'.join(cands)
+        except Exception:
+            if not peer:
+                raise
+            self.record('error', error='dialogue prediction failed')
+            return 'ERR prediction'
+        finally:
+            if peer:
+                self.scorer.prefixes.pop(ctx, None)
         ms = (time.perf_counter() - t) * 1000
         slack = round(deadline - time.monotonic() * 1000, 1)
         self.recent.append({"t": time.monotonic(), "cands": cands, "ranks": list(range(len(cands))),
                             "notes": [""] * len(cands), "order": list(range(len(cands))), "used": slack >= 0,
                             "gens": {}, "kind": "prediction", "trace": trace})
-        self.record("prediction", ctx=self.text(ctx), cands=[self.text(c) for c in cands], ms=round(ms, 1),
+        logged = len if peer else self.text
+        self.record("prediction", ctx=logged(ctx), cands=[logged(c) for c in cands], ms=round(ms, 1),
+                    **({'dialogue': bool(peer), 'dialogue_status': reason} if self.dialogue else {}),
                     slack_ms=slack, used=slack >= 0, **({"trace": trace} if trace else {}))
-        return "\t".join(cands)
+        return reply
 
     def commit(self, line: str) -> None:
         """Attribute a committed text to the latest decision that offered it."""
@@ -352,10 +435,12 @@ class Service:
         if len(f) not in (3, 5, 6):
             return
         keys, text = f[1], f[2]
+        if self.dialogue:
+            self.last_commit = time.monotonic(), text
         traced = len(f) == 6
         trace = f[5] if traced and TRACE_ID.fullmatch(f[5]) else None
         selection = None
-        if len(f) >= 5 and f[3] in ("rime", "correction", "generated", "prediction"):
+        if len(f) >= 5 and f[3] in ("rime", "correction", "generated", "prediction", "completion"):
             try:
                 position = int(f[4])
             except ValueError:
@@ -364,7 +449,9 @@ class Service:
                 selection = {"source": f[3], "index": position}
         match = None
         now = time.monotonic()
-        recent = () if traced and (trace is None or selection is None) else reversed(self.recent)
+        # Lua inserts completions after ranking. Never attribute them to a same-text Rime entry.
+        completion = selection and selection['source'] == 'completion'
+        recent = () if completion or (traced and (trace is None or selection is None)) else reversed(self.recent)
         for d in recent:
             if now - d["t"] > MATCH_WINDOW_S:
                 break
@@ -424,13 +511,18 @@ class Service:
         trace = None
         if text.startswith("AIPT\t"):
             trace, sep, text = text[5:].partition("\t")
-            if not sep or not TRACE_ID.fullmatch(trace) or not text.startswith(("AIP3\t", "AIP4\t", "AIPP\t")):
+            if not sep or not TRACE_ID.fullmatch(trace) or not text.startswith(("AIP3\t", "AIP4\t", "AIPP\t", "AIPY\t")):
                 return "ERR bad request"
-        return self.predict(text, trace) if text.startswith("AIPP\t") else self.answer(text, trace)
+        return self.predict(text, trace) if text.startswith(("AIPP\t", "AIPY\t")) else self.answer(text, trace)
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             line = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            if line and self.pending_timer is not None:
+                # New input takes priority. Lattice.update computes any missing states on demand.
+                self.pending_timer.cancel()
+                self.pending_timer = None
+                self.last_lattice = None
             if line.startswith(b"AIPC\t"):
                 self.commit(line.decode("utf-8", "replace"))
             elif line:
@@ -442,22 +534,31 @@ class Service:
                     reply = f"ERR {type(e).__name__}"
                 writer.write(reply.encode() + b"\n")
                 await writer.drain()
-                writer.close()  # the client has its answer; now prepare for the next key
-                try:
-                    self.after_reply()
-                except Exception as e:
-                    logger.exception("generation after the reply failed")
-                    self.record("error", error=f"after reply: {type(e).__name__}: {e}")
+                writer.close()
+                if self.last_lattice is not None and self.pending_timer is None:
+                    # Give an immediate commit/prediction a chance to skip speculative GPU work.
+                    self.pending_timer = asyncio.get_running_loop().call_later(0.004, self.after_reply)
         except (asyncio.TimeoutError, ConnectionError):
             pass
         finally:
             writer.close()
 
 
-def warm_up(scorer: Scorer, beta: float) -> None:
+def warm_up(scorer: Scorer, beta: float, *, reload: bool = False) -> None:
     """Run the shapes typing produces (1-10 candidates of 1-4 tokens, short and long contexts)
     once, so CUDA loads its kernels now instead of during the first keystrokes."""
     words = ["的", "我们", "这个问题", "实验结果表明", "一下", "以下", "他们", "可以", "时间复杂度", "动量"]
+    if reload:
+        # CUDA kernels are already loaded in this process. Exercise each path once.
+        ctx = "我们"
+        scorer.order(ctx, words * 2, list(range(20)), beta)
+        scorer.generator.predict(ctx)
+        lat = Lattice(scorer.generator, ctx, GEN_BEAM)
+        for prefix in ("n", "ni", "nih", "niha", "nihao"):
+            lat.update(prefix)
+            lat.pending()
+        scorer.prefixes.clear()
+        return
     for ctx in ("好", "我觉得这个方案还可以", "我觉得这个方案还可以但是需要再讨论一下细节然后我们再"):
         for n in range(1, len(words) + 1):
             for shift in range(4):  # different token lengths in the batch
@@ -482,16 +583,21 @@ async def serve(args: argparse.Namespace) -> None:
     device = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
     torch.set_num_threads(min(4, os.cpu_count() or 1))
 
+    warmed = False
+
     def load() -> Scorer:
+        nonlocal warmed
         t = time.perf_counter()
         scorer = Scorer(args.model, device)
         scorer.generator = Generator(scorer)  # for AIP4
-        warm_up(scorer, args.beta)
+        warm_up(scorer, args.beta, reload=warmed and args.fast_reload and device == "cuda")
+        warmed = True
         logger.info("model {} on {} loaded in {:.1f}s", Path(args.model).name, device, time.perf_counter() - t)
         return scorer
 
     service = Service(load, args.beta, args.context_chars, args.idle_unload_min * 60, args.log_text,
-                      generation_policy=args.generation_policy)
+                      generation_policy=args.generation_policy,
+                      correction_profile=load_profile(args.correction_profile) if args.correction_profile else frozenset())
     service.record("service", what="start", model=Path(args.model).name, beta=args.beta, log_text=args.log_text,
                    policy=args.generation_policy, idle_unload_min=args.idle_unload_min)
     service.ensure_loaded()
@@ -501,6 +607,8 @@ async def serve(args: argparse.Namespace) -> None:
     server = await asyncio.start_unix_server(service.handle, path=str(sock))
     sock.chmod(0o600)
     logger.info("listening on {}; decision log in {}", sock, args.log_dir)
+    if args.dialogue_apps:
+        service.dialogue = DialogueReader(args.dialogue_apps)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -509,6 +617,8 @@ async def serve(args: argparse.Namespace) -> None:
     async with server:
         await stop.wait()
     idle_task.cancel()
+    if service.dialogue:
+        service.dialogue.close()
     sock.unlink(missing_ok=True)
     service.record("service", what="stop", scored=service.n, cache_hits=service.hits, late=service.late,
                    missed=service.missed, commits=service.commits)
@@ -529,6 +639,10 @@ def main() -> None:
                    help="free the GPU after this many idle minutes (0 = never); reloads on the next request")
     p.add_argument("--generation-policy", choices=POLICIES, default="off",
                    help="optional display filter for generated candidates; off keeps existing behavior")
+    p.add_argument("--fast-reload", action=argparse.BooleanOptionalAction, default=True,
+                   help="short CUDA warmup after idle unload in an already warmed process")
+    p.add_argument("--correction-profile", type=Path, help="optional local edit preferences from typo_eval_profile.py")
+    p.add_argument('--dialogue-apps', nargs='+', help="process names for automatic focused-chat predictions, or '*' for all apps")
     p.add_argument("--log-dir", type=Path, default=state / "aipinyin")
     p.add_argument("--log-text", action=argparse.BooleanOptionalAction, default=True,
                    help="write context, candidates and committed text to the decision log (else only lengths)")

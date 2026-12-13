@@ -59,7 +59,7 @@ class Server:
         self.sock, self.log_dir = str(tmp / "s.sock"), tmp / "log"
         self.proc = subprocess.Popen([sys.executable, str(AI / "server/aipinyin_server.py"), "--socket", self.sock,
                                       "--log-dir", str(self.log_dir), *extra],
-                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, text=True)
         t0 = time.time()
         check("server starts and listens", wait_for(lambda: Path(self.sock).exists(), 60))
         check("model loaded and warmed up",
@@ -186,22 +186,47 @@ def main() -> None:
         check("unloaded: answers at once with ERR loading", r == "ERR loading",
               f"{r!r} in {(time.perf_counter() - t) * 1000:.1f} ms")
         check("unloaded: cached request still answered", send(sock, "AIP1\t年轻人是国家的\t0\t栋梁\t1\t动量") == "0 1")
-        check("reloads on demand", wait_for(lambda: send(sock, "AIP1\t新的上文\t0\t栋梁\t1\t动量") != "ERR loading", 60))
+        check("reloads on demand", wait_for(lambda: send(sock, "AIP1\t新的上文\t0\t栋梁\t1\t动量") != "ERR loading", 60),
+              f"{time.perf_counter() - t:.2f}s")
+        entries = "".join(f"\t{i}\t0\t\t{word}" for i, word in enumerate(
+            "左后 左候 做后 坐后 左 左边 后 后面 以后 最好 右后 左右 左侧 最 最终 做 坐 候 昨天 之后".split()))
+        for prefix in ('z', 'zu', 'zuo', 'zuoh', 'zuoho'):
+            dl = time.monotonic() * 1000 + 80
+            send(sock, f'AIP4\t{dl:.0f}\t{prefix}\t2\t2\t我们讨论到这里\t0\t0\t\t左')
+        dl = time.monotonic() * 1000 + 80
+        r = send(sock, f"AIP4\t{dl:.0f}\tzuohou\t2\t2\t我们讨论到这里{entries}\t0\t8\tzuihou\t最后")
+        fields = r.split("\t")
+        check("reload: 20 candidates plus correction and generation", len(fields) == 3 and fields[2] != 'late'
+              and sorted(map(int, fields[0].split())) == list(range(21)) and bool(fields[1]), r)
+        r = send(sock, f"AIPP\t{time.monotonic() * 1000 + 50:.0f}\t我们讨论到最后")
+        check("reload: prediction", bool(r) and not r.startswith('ERR'), r)
     finally:
         code = srv.stop()
     check("stops cleanly and removes its socket", code == 0 and not Path(sock).exists(), f"exit {code}")
     check("service start/stop logged", find(log_dir, lambda r: r["event"] == "service" and r["what"] == "stop") is not None)
 
     # --no-log-text: lengths only
-    srv = Server("--no-log-text")
+    with tempfile.TemporaryDirectory() as directory:
+        profile = Path(directory) / 'profile.json'
+        profile.write_text('["+g"]', encoding='utf-8')
+        srv = Server("--no-log-text", "--correction-profile", str(profile))
     try:
+        def correction(keys):
+            dl = time.monotonic() * 1000 + 5000
+            response = send(srv.sock, f'AIP3\t{dl:.0f}\t{keys}\t今天\t0\t0\t\t完善\t0\t8\twanshang\t晚上')
+            return float(response.split('\t')[1])
+
+        baseline = correction('wanshanh')
+        boosted = correction('wanshan')
+        check('profile: matching edit changes margin even with identical candidate text',
+              abs(boosted - baseline - 0.75) < 0.02 and correction('wanshan') == boosted)
         send(srv.sock, "AIP1\t我在研究量化交易的\t0\t栋梁\t1\t动量")
         send(srv.sock, "AIPC\tdongliang\t动量\trime\t0", reply=False)
         wait_for(lambda: find(srv.log_dir, lambda r: r["event"] == "commit"), 10)
     finally:
         srv.stop()
     raw = (srv.log_dir / "decisions.jsonl").read_text(encoding="utf-8")
-    check("--no-log-text: no text in the log", all(w not in raw for w in ("量化", "栋梁", "动量", "dongliang")),
+    check("--no-log-text: no text in the log", all(w not in raw for w in ("量化", "栋梁", "动量", "dongliang", "wanshan", "晚上", "+g")),
           f"{len(raw.splitlines())} records")
     commit = find(srv.log_dir, lambda r: r["event"] == "commit")
     check("--no-log-text retains source and index only", commit is not None

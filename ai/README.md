@@ -42,6 +42,12 @@
 
 ## 错字纠正
 
+`swap_initials: true` 默认开启简拼换位纠错。末尾三个字母都是简拼声母、且整串无法按标准音节切分时，额外尝试交换其中两个相邻字母。查询仍受原来的时间和候选数限制。简拼换位候选与原候选直接比较，领先至少 3 分才显示。只有末尾三字之前的文字相同且非空，并且领先超过 `correction_first_margin`（默认 4）时，才允许升到首位。单独输入三个简拼字母时保留原首选。
+
+例如整串 `nijuedemzy` 可以首选「你觉得怎么样」。已上屏「你觉得」后输入 `mzy` 时，可在第二位选择「怎么样」。上文是「例会定在」时，`mzy` 也可以是「每周一」。实际位置取决于词库和模型打分。设置 `swap_initials: false` 可单独关闭这项功能。
+
+可在 `aipinyin.yaml` 中设置 `correction_min_margin: -16`。如果已扣分的纠错词比最佳原候选低超过 16 分，就不再把它插到第二位。该选项默认未设置。没有完整的原候选可比较时，仍按原规则显示。分差只表示相对排序，不能当作概率。
+
 **数据**（`eval/typo_dataset.py`）：同一份打字历史里，紧挨着的两次上屏文字不同、拼音只差 1–2 个字母的 665 对（前一次的拼音近似当时敲出的错键）。差 1 个字母的 312 对中：漏字母 96、按到不相邻的键 64、多字母 49、相邻键 36、前后鼻音 31、平翘舌 21、颠倒 14。另按此比例往普通样本里注入一处错误，得到 1431 条人造错字。
 
 **先试了 Rime 现成的办法**（`eval/typo_eval.py`，开着 AI 层，报告集首选正确率）：
@@ -181,8 +187,55 @@ ai/.venv/bin/python ai/tests/test_usage_eval.py
 - `predict_max_candidates: 3` 可试用较短联想菜单，限制作用在表情等过滤之后；默认 `5` 沿用原有行为，即模型出最多 5 个词，后续过滤可能额外插入表情。空格和连续次数仍由各自开关控制。
 - 测试服务可用 `--generation-policy rime-second`（生成候选必须达到第二个整段原生候选的分数），或 `rime-second-and-short`（另对只有一个整段原生候选且少于 9 个拼音字母的输入按分差过滤）。未指定时为 `off`，仍按原规则显示 `〔AI〕`。这些选项只影响排序或展示，生成和打分照常计算。
 - 空闲释放对照使用现有的 `--idle-unload-min`，默认 30。需自定义日用服务时，用 `systemctl --user edit aipinyin.service` 在 drop-in 中清空并重写 `ExecStart`，保留原命令与参数，再加想试用的参数；先用 `systemctl --user cat aipinyin.service` 确认现有路径和参数。重启用户服务后生效，删除对应 override 后可恢复默认值。
+- CUDA 首次加载完整预热。同一进程空闲释放后，重新加载只预热一次排序、联想和逐键生成。加 `--no-fast-reload` 可以恢复每次完整预热。CPU 沿用完整预热。
+
+### 个性化拼音纠错（可选）
+
+`ai/.venv/bin/python ai/eval/typo_eval_profile.py --include-manual` 会把疑似手动修改作为辅助证据。只看短时间内相同上文的单步修改，要求原请求已包含最终选词及对应的正确拼音，并且该编辑在其他键串上有实际选中纠错的记录。正常追加字母不算手改。日志无法确认退格意图，因此默认不采用这些样本。
+
+从仓库根目录运行 `ai/.venv/bin/python ai/eval/typo_eval_profile.py --days 14`。脚本只采用能关联到原请求的上屏，排除已启用个性化的决策。先用时间靠前的 70% 学习，在后 30% 检查已选词是否提前或后移。日志只能回放当时进入打分的候选，无法判断未选词是不是用户想打的词。
+
+加 `--output ai/state/typo-profile.json` 可用全部合格样本导出本机文件。文件仅包含至少在两种不同键串上选中过的单步编辑，例如 `+g` 表示补 g，`~hi` 表示把 hi 调换为 ih。文件权限为 0600，已存在时请换新文件名。无文本日志不能用于学习。
+
+在服务启动参数中加入 `--correction-profile /绝对路径/typo-profile.json` 并重启服务即可试用。服务启动时读取一次，匹配的纠错候选少扣 0.75 分，仍由原有的显示和首选门槛决定位置。移除参数并重启即可关闭。日志中的 `penalty` 是实际扣分。默认关闭，服务不会自动写入个人规则。
+
+### 联想补全与长词回放
+
+`predict_complete: true` 需要新版服务和 Lua。联想出现后直接输入拼音，接下来 5 秒内输入 2–3 个字母，若模型前三个联想中有拼音前缀匹配、至少还差两个字母的多字词，且它尚未排进前三位，就在第 3 位显示一项 `〔补全〕`。空格仍选当前第一项。按 Esc 关闭联想后再打字不会带出补全。补全只使用当前输入上下文的联想，服务通过 `AIPY` 随联想返回 `词:拼音`，无需额外模型请求。补全上屏单独记为 `selection.source=completion`，不计入普通选词训练。
+
+`AIPP` 和 `AIPY` 都会在第一轮推理后估算剩余时间。时间紧张时直接返回第一轮结果，较长的联想可能减少。第一轮本身超时仍会跳过联想。
+
+运行 `ai/.venv/bin/python ai/eval/typing_replay.py --days 14` 可比较补全和长词提示机会。长词用至少三个字、六个拼音字母的历史输入近似。脚本分别回放重复长词的三字母前缀、连续上文中出现过的长词的四字母前缀。上文连续性按服务生命周期、时间间隔和上文末尾推测。只输出汇总，不建立日用词库。节省字母数假设提示一出现就选中，未扣除选词成本。
 
 独立对照（需要本机评测数据、已准备的 Rime 测试目录及模型，在隔离副本运行）：`ai/.venv/bin/python ai/eval/generation_filter_eval.py --policy rime-second-and-short`。依次启动两个测试服务，重放同一批键。每次只额外加载一个模型。不要把评测请求发给日用服务。
+
+### 自动对话联想（实验性）
+
+在服务启动参数中加 `--dialogue-apps '*'` 可对所有应用启用自动对话联想。也可以用 `--dialogue-apps chrome code wechat` 指定进程名。默认关闭。启用后照常输入中文，上屏时自动尝试结合对方最近一条消息预测下一词。无需复制内容，也没有额外按键。
+
+服务通过系统 Python 的 AT-SPI 接口检查获得焦点的输入框。只接受附近有明确发言人标记的消息，例如标为 `assistant` 或「对方」的只读区域。读取上限为消息末尾 64 字和光标前 32 字。遇到密码框、选区、草稿不匹配、无法识别发言人或读取超过 10 ms 时，沿用普通联想。仅对本次预测使用对话，随后移除对应模型前缀缓存。该次 `prediction` 日志中的上文和候选只记长度，`dialogue_status` 记录是否匹配。普通输入和上屏仍遵循服务的日志设置。
+
+允许进程并不能保证应用提供了所需的控件结构。Chrome 临时测试页和 GTK 测试窗口已验证。微信、VS Code 和真实聊天网站的界面可能缺少发言人标记。终端文本缺少可靠边界，服务不解析终端输出。
+
+### 对话上下文验证
+
+日用输入法的上文来自 Rime 提交的文字。要评估上一轮回复的作用，可以在 GNOME Wayland 下从仓库根目录运行以下实验。需要系统 Python 的 PyGObject、GTK 4 和 AT-SPI。测试会短暂显示窗口，请让它保留焦点。
+
+```bash
+/usr/bin/python3 ai/eval/dialogue_probe.py
+/usr/bin/python3 ai/eval/dialogue_probe.py --browser
+/usr/bin/python3 ai/eval/dialogue_probe.py --terminal
+/usr/bin/python3 ai/eval/dialogue_probe.py --model
+ai/eval/setup_rime.sh
+/usr/bin/python3 ai/eval/dialogue_probe.py --rime ai/eval
+ai/.venv/bin/python ai/tests/test_dialogue.py
+```
+
+`dialogue_probe.py` 仅查找自己创建的进程。GTK 窗口用标记为 `assistant` 的只读区域和 `draft` 输入框模拟对话，核对删改、光标移动、切到密码框和另一个没有消息的窗口。Chrome 模式使用临时用户目录、本地测试网页和 `--force-renderer-accessibility`。`test_dialogue.py` 在独立服务中用真实 Rime 和千问验证自动读取、话题变化、回退和日志字段。
+
+`--terminal` 会启动独立 Ptyxis 进程，等终端获得焦点后再输出带有“上一轮”和“草稿”标记的固定样例。该实验仅验证无障碍接口能否读取新输出及光标位置。真实终端聊天应用还需提供可靠的消息分界。
+
+`--model` 和 `--rime` 各自会额外加载一个离线模型，请逐个运行。它们只使用预设模拟对话，测试服务通过 `--no-log-text` 仅保存长度。模型对照使用 500 ms 预算，Rime 用测试目录中的时限。`--rime` 在提交前通过 `aipinyin_context` 注入上文，按数字 1 核对上屏。每组按键间隔默认 120 ms，可设 `RIME_KEYS_GROUP_DELAY_MS=0` 做连续输入压力测试。脚本不会安装日用采集器。
 
 ## 目录
 
@@ -204,9 +257,9 @@ ai/.venv/bin/python ai/tests/test_usage_eval.py
 ## 测试
 
 ```bash
-.venv/bin/python tests/test_server.py                     # 协议、截止时间、纠错、生成、联想、日志、空闲释放（50 项）
-.venv/bin/python tests/test_predict.py                    # 联想的按键行为（真实 librime + 测试服务，18 项）
-.venv/bin/python tests/test_usage_eval.py                 # 日志归因、回放与空闲模拟（10 项，无需 GPU）
+.venv/bin/python tests/test_server.py                     # 协议、截止时间、纠错、生成、联想、日志、空闲释放与重载（53 项）
+.venv/bin/python tests/test_predict.py                    # 联想与简拼换位（真实 librime + 测试服务，24 项）
+.venv/bin/python tests/test_usage_eval.py                 # 日志归因、回放、个性化纠错与空闲模拟（15 项，无需 GPU）
 eval/setup_rime.sh                                         # 准备干净的测试用 Rime 目录
 .venv/bin/python tests/test_attribution.py                # 已准备测试目录；真实 librime + 仿真评分器，无需 GPU
 .venv/bin/python eval/e2e_eval.py /run/user/$(id -u)/aipinyin.sock   # 真实 librime+Lua+服务，含错字集

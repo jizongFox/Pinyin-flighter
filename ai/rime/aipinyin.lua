@@ -146,6 +146,8 @@ local function selected_fields(ctx, text)
   local source
   if seg:has_tag("prediction") then
     source = "prediction"
+  elseif cand.type == "aipinyin_completion" then
+    source = "completion"
   elseif cand.type == "aipinyin" then
     if cand.comment == "〔AI〕" then
       source = "generated"
@@ -183,10 +185,12 @@ function M.init(env)
   env.timeout = cfg:get_int("aipinyin/timeout_ms") or 80
   env.idle = cfg:get_int("aipinyin/idle_reset_s") or 300
   env.cor_min = cfg:get_int("aipinyin/correction_min_len") or 4
+  env.swap_initials = cfg:get_bool("aipinyin/swap_initials") == true
   env.cor_max = cfg:get_int("aipinyin/max_corrections") or 8
   env.cor_budget = cfg:get_int("aipinyin/correction_budget_ms") or 15
   env.cor_show = cfg:get_int("aipinyin/correction_show") or 2
   env.cor_first_margin = tonumber(cfg:get_string("aipinyin/correction_first_margin") or "") or 4
+  env.cor_min_margin = tonumber(cfg:get_string("aipinyin/correction_min_margin") or "")
   env.cor_penalty = tostring(tonumber(cfg:get_string("aipinyin/correction_penalty") or "") or 6)
   env.cor_penalty_fuzzy = tostring(tonumber(cfg:get_string("aipinyin/correction_penalty_fuzzy") or "")
                                    or tonumber(env.cor_penalty))
@@ -195,6 +199,7 @@ function M.init(env)
   env.gen_penalty = tostring(tonumber(cfg:get_string("aipinyin/generate_penalty") or "") or 2)
   env.gen_max = tostring(cfg:get_int("aipinyin/generate_max") or 2)
   env.predict_limit = cfg:get_int("aipinyin/predict_max_candidates") or 5
+  env.complete = cfg:get_bool("aipinyin/predict_complete") == true
   init_trace(env, cfg)
   if cfg:get_bool("aipinyin/correction") ~= false and client then
     local ok, tran = pcall(Component.Translator, env.engine, "", "script_translator@translator")
@@ -217,7 +222,7 @@ function M.init(env)
     -- Tell the server what was finally committed (and from which keys), for its decision log.
     if client and client.notify then
       local fields = ""
-      if env.log_selected then
+      if env.log_selected or env.complete then
         local ok, source, index = pcall(selected_fields, ctx, text)
         source = ok and source or nil
         local trace
@@ -226,7 +231,11 @@ function M.init(env)
         elseif source and env.trace_input == ctx.input then
           trace = env.trace
         end
-        fields = "\t" .. (source or "") .. "\t" .. (source and index or "") .. "\t" .. (trace or "")
+        if source == "completion" then
+          fields = "\tcompletion\t" .. index
+        elseif env.log_selected then
+          fields = "\t" .. (source or "") .. "\t" .. (source and index or "") .. "\t" .. (trace or "")
+        end
         env.trace, env.trace_input = nil, nil
       end
       pcall(client.notify, env.socket, "AIPC\t" .. clean(ctx.input) .. "\t" .. clean(text) .. fields .. "\n", 20)
@@ -246,12 +255,38 @@ local function context_text(env)
   return env.history
 end
 
+-- Rime accepts an abbreviated tail after full pinyin, e.g. nijuede + zmy.
+local INITIAL_SUFFIX = ("[bpmfdtnlgkhjqxrzcsyw]"):rep(3) .. "$"
+
+local function swap_variants(input)
+  local stem, a, b, c = input:match("^(.*)(.)(.)(.)$")
+  local out = {}
+  if a ~= b then out[#out + 1] = stem .. b .. a .. c end
+  if b ~= c then out[#out + 1] = stem .. a .. c .. b end
+  return out
+end
+
+local function same_phrase_prefix(a, b)
+  local n = utf8.len(a)
+  return n > 3 and n == utf8.len(b)
+      and a:sub(1, utf8.offset(a, -3) - 1) == b:sub(1, utf8.offset(b, -3) - 1)
+end
+
 -- The best few corrections: Rime's first candidate for each variant, by Rime's own quality.
 local function corrections(input, buf, env)
   local have, found = {}, {}
   for _, c in ipairs(buf) do have[c.text] = true end
   local t0 = client.now_ms()
-  local vs, fuzzy = variants(input)
+  local vs, fuzzy, initials = {}, {}, {}
+  if #input >= env.cor_min then vs, fuzzy = variants(input) end
+  if env.swap_initials and input:match(INITIAL_SUFFIX) and not splits(input) then
+    for _, v in ipairs(swap_variants(input)) do
+      if not splits(v) then
+        initials[v] = true
+        vs[#vs + 1] = v
+      end
+    end
+  end
   for _, v in ipairs(vs) do
     if client.now_ms() - t0 > env.cor_budget then break end
     local seg = Segment(0, #v)
@@ -259,10 +294,10 @@ local function corrections(input, buf, env)
     local tr = env.tran:query(v, seg)
     if tr then
       for c in tr:iter() do
-        if c._end == #v and han_only(c.text) and not have[c.text] then
+        if c._end == #v and han_only(c.text) and not have[c.text] and (not initials[v] or utf8.len(c.text) >= 3) then
           have[c.text] = true
-          found[#found + 1] = { text = c.text, variant = v, quality = c.quality,
-                                penalty = fuzzy[v] and env.cor_penalty_fuzzy or env.cor_penalty }
+          found[#found + 1] = { text = c.text, variant = v, quality = c.quality, initials = initials[v],
+                                penalty = initials[v] and "0" or (fuzzy[v] and env.cor_penalty_fuzzy or env.cor_penalty) }
         end
         break
       end
@@ -285,7 +320,8 @@ local function rerank(buf, env)
   end
   local input = context.input:sub(seg.start + 1, seg._end)
   local cors = {}
-  if env.tran and #input >= env.cor_min and input:match("^[a-z]+$") then
+  if env.tran and (#input >= env.cor_min or (env.swap_initials and #input == 3 and input:match(INITIAL_SUFFIX)))
+      and input:match("^[a-z]+$") then
     cors = corrections(input, buf, env)
   end
   local ctx = context_text(env)
@@ -354,11 +390,18 @@ local function rerank(buf, env)
     if j > #slots then
       local c = cors[j - #slots]
       local at
+      -- A short abbreviation is ambiguous. Promote only a correction that leaves
+      -- the non-empty phrase before the last three characters untouched.
+      local allow_first = true
+      if c.initials then
+        if not margin or margin < 3 or not own[1] then break end
+        allow_first = same_phrase_prefix(c.text, own[1].text)
+      end
       if #slots == 0 then
         at = math.min(2, #out + 1)  -- never ahead of Rime's own first (e.g. an English word)
-      elseif pos == 1 and margin and margin > env.cor_first_margin then
+      elseif allow_first and pos == 1 and margin and margin > env.cor_first_margin then
         at = slots[1]
-      elseif pos <= env.cor_show then
+      elseif pos <= env.cor_show and (not env.cor_min_margin or not margin or margin >= env.cor_min_margin) then
         at = slots[math.max(pos, 2)] or (slots[#slots] + 1)
       end
       if at then
@@ -406,6 +449,28 @@ local function rerank(buf, env)
   return out
 end
 
+local function complete(out, env)
+  local ctx = env.engine.context
+  local seg, keys = ctx.composition:back(), ctx.input
+  if #out < 2 or not seg or not seg:has_tag("abc") or seg.start ~= 0 or seg._end ~= #keys
+      or not keys:match("^[a-z][a-z][a-z]?$") or ctx:get_option("ascii_mode") then return end
+  local expires = tonumber(ctx:get_property("aipinyin_complete_until")) or 0
+  if client.now_ms() > expires then return end
+  for word, py in ctx:get_property("aipinyin_hints"):gmatch("([^:\t]+):([a-z]+)") do
+    if #py >= #keys + 2 and py:sub(1, #keys) == keys then
+      for i, c in ipairs(out) do
+        if c.text == word then
+          if i <= 3 then return end
+          table.remove(out, i)
+          break
+        end
+      end
+      table.insert(out, 3, Candidate("aipinyin_completion", 0, #keys, word, "〔补全〕"))
+      return
+    end
+  end
+end
+
 function M.func(input, env)
   local seg = env.engine.context.composition:back()
   if env.predict_limit == 3 and seg and seg:has_tag("prediction") then
@@ -429,7 +494,9 @@ function M.func(input, env)
       local ok, res = pcall(rerank, buf, env)
       if ok then out = res else log.warning("aipinyin: " .. tostring(res)) end
     end
-    for _, c in ipairs(out or buf) do yield(c) end
+    out = out or buf
+    if client and env.complete then complete(out, env) end
+    for _, c in ipairs(out) do yield(c) end
     flushed = true
   end
   for cand in input:iter() do
@@ -475,10 +542,20 @@ local function predict(ctx, env)
   if ctx:get_option("ascii_mode") or not ends_with_han(c.text) then return end
   local text = tail(ctx:get_property("aipinyin_context") .. env.history, env.ctx_chars)
   local deadline = client.now_ms() + env.timeout
-  local request, trace = traced_request(env, "AIPP\t" .. deadline .. "\t" .. clean(text) .. "\n")
+  local head = env.complete and "AIPY" or "AIPP"
+  local request, trace = traced_request(env, head .. "\t" .. deadline .. "\t" .. clean(text) .. "\n")
   local reply = client.request(env.socket, request, env.timeout)
   if trace and reply == "ERR bad request" then env.trace_id = nil end
   if not reply or reply == "" or reply:sub(1, 3) == "ERR" then return end
+  if env.complete then
+    local hints, words = {}, {}
+    for word, py in reply:gmatch("([^:\t]+):([a-z]*)") do
+      words[#words + 1] = word
+      if #words <= 3 and py ~= "" then hints[#hints + 1] = word .. ":" .. py end
+    end
+    ctx:set_property("aipinyin_hints", table.concat(hints, "\t"))
+    reply = table.concat(words, "\t")
+  end
   ctx:set_property("aipinyin_predictions", reply)
   if env.log_selected then ctx:set_property("aipinyin_prediction_trace", trace or "") end
   local seg = Segment(0, 0)
@@ -490,6 +567,7 @@ end
 function P.init(env)
   local cfg = env.engine.schema.config
   env.on = cfg:get_bool("aipinyin/predict") == true and client ~= nil
+  env.complete = cfg:get_bool("aipinyin/predict_complete") == true
   init_trace(env, cfg)
   env.timeout = cfg:get_int("aipinyin/predict_timeout_ms") or 50
   env.max_chain = cfg:get_int("aipinyin/predict_max_chain") or 3
@@ -502,6 +580,7 @@ function P.init(env)
   if not env.on then return end
   local context = env.engine.context
   env.commit_conn = context.commit_notifier:connect(function(ctx)
+    if env.complete then ctx:set_property("aipinyin_complete_until", "") end
     local text = ctx:get_commit_text()
     local now = os.time()
     local given = ctx:get_property("aipinyin_context")
@@ -530,7 +609,10 @@ function P.func(key, env)
   env.key = (plain and kc == 0x20) and "space" or (plain and kc >= 0x30 and kc <= 0x39) and "digit" or "other"
   local ctx = env.engine.context
   local comp = ctx.composition
-  if comp:empty() or not comp:back():has_tag("prediction") then return 2 end
+  if comp:empty() or not comp:back():has_tag("prediction") then
+    if env.complete and comp:empty() then ctx:set_property("aipinyin_complete_until", "") end
+    return 2
+  end
   local pick = (env.key == "digit" and kc ~= 0x30) and kc - 0x31 or (env.key == "space" and env.space_picks) and 0 or nil
   if pick and comp:back():get_candidate_at(pick) then
     local n = env.commits
@@ -541,6 +623,9 @@ function P.func(key, env)
     return 1
   end
   ctx:clear()
+  if env.complete and plain and kc >= 0x61 and kc <= 0x7a then
+    ctx:set_property("aipinyin_complete_until", tostring(client.now_ms() + 5000))
+  end
   return kc == 0xff1b and 1 or 2  -- Escape only closes; the rest carries on as usual
 end
 

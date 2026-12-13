@@ -118,6 +118,18 @@ def main() -> None:
         check("prediction limit: digit 4 is passed through", len(outside[1]["cands"]) == 3
               and outside[2]["handled"] == "0" and not outside[2]["commit"] and not outside[2]["cands"])
 
+        for script_line, expected in [
+            ("\tnijuedemzy {space}", "你觉得怎么样"),
+            ("\tnjdmzy {space}", "你觉得怎么样"),
+            ("你觉得\tmzy 2", "怎么样"),
+            ("你觉得\tzmy {space}", "怎么样"),
+            ("例会定在\tmzy {space}", "每周一"),
+            ("他从不\tmzy {space}", "满足于"),
+        ]:
+            [result] = run([script_line], sock)
+            check(f"initials: {script_line!r} -> {expected}", result[-1]['commit'] == expected,
+                  str(result[0]['cands'][:3]))
+
         plain = run(script, str(tmp / "missing.sock"))
         check("no server: no predictions, keys behave as in plain Rime",
               all(not g["cands"] for rows in plain for g in rows if g["commit"] and g["group"] != "kaihui")

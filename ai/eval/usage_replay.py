@@ -1,6 +1,7 @@
 """Replay candidate slots from decision logs. A slot is not a confirmed panel position."""
 
 import math
+import re
 import sys
 from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import dataclass
@@ -73,7 +74,14 @@ def build_menu(decision: dict, beta: float) -> tuple[Candidate | None, ...] | No
         if cands[i].source != "correction":
             continue
         margin = decision.get("margin")
-        if pos == 0 and isinstance(margin, (int, float)) and margin > 4:
+        keys, note = decision.get("input", ""), raw[i]["note"]
+        initials = (raw[i].get("penalty") == 0 and isinstance(keys, str)
+                    and re.search(r"[bpmfdtnlgkhjqxrzcsyw]{3}$", keys)
+                    and keys[:-3] == note[:-3] and edit_kind(keys, note) == "相邻交换")
+        if initials and (not isinstance(margin, (int, float)) or margin < 3):
+            break
+        same_prefix = len(cands[i].text) > 3 and cands[i].text[:-3] == own[0].text[:-3]
+        if pos == 0 and isinstance(margin, (int, float)) and margin > 4 and (not initials or same_prefix):
             at = slots[0]
         elif pos < 2:
             at = slots[1] if len(slots) > 1 else slots[-1] + 1
@@ -125,7 +133,7 @@ def build_menu(decision: dict, beta: float) -> tuple[Candidate | None, ...] | No
     return tuple(menu)
 
 
-def attribute(rows):
+def attribute(rows, *, on_sample=None):
     """Prefer exact request IDs. For legacy logs, only try the unambiguous adjacent request."""
     latest = None
     service = 0
@@ -153,13 +161,16 @@ def attribute(rows):
                 if len(traced) > 64:
                     traced.popitem(last=False)
         elif event == "commit":
+            request = latest
             if "trace" in row:
                 request = traced.get(row["trace"]) if isinstance(row["trace"], str) else None
                 outcome = (match_commit(time, row, request, histories, service, beta)
                            if request and row.get("attribution") == "trace" else "无可靠请求关联")
             else:
-                outcome = match_commit(time, row, latest, histories, service, beta)
+                outcome = match_commit(time, row, request, histories, service, beta)
             if isinstance(outcome, Sample):
+                if on_sample is not None:
+                    on_sample(outcome, request[1], beta)
                 samples.append(outcome)
                 counts[outcome.source] += 1
             elif isinstance(outcome, int):

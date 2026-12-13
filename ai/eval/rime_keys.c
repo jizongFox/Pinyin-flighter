@@ -49,6 +49,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   int comments = getenv("RIME_KEYS_COMMENTS") != NULL;
+  const char* delay = getenv("RIME_KEYS_GROUP_DELAY_MS");
+  long delay_ms = delay ? strtol(delay, NULL, 10) : 0;
   char line[4096];
   while (fgets(line, sizeof line, stdin)) {
     line[strcspn(line, "\r\n")] = 0;
@@ -63,6 +65,10 @@ int main(int argc, char** argv) {
       }
     }
     for (char* group = strtok(keys, " "); group; group = strtok(NULL, " ")) {
+      if (group != keys && delay_ms > 0 && delay_ms <= 1000) {
+        struct timespec pause = {delay_ms / 1000, delay_ms % 1000 * 1000000};
+        nanosleep(&pause, NULL);
+      }
       char handled[256] = "";
       size_t n = strlen(group);
       struct timespec t0, t1;

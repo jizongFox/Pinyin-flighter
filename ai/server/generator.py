@@ -74,15 +74,22 @@ class Generator:
         self.han = torch.tensor(sorted(set(itertools.chain(*self.table.values()))), device=scorer.device)
 
     @torch.inference_mode()
-    def predict(self, ctx: str, k: int = 5, first: int = 10, second: int = 5) -> list[str]:
+    def predict(self, ctx: str, k: int = 5, first: int = 10, second: int = 5, *,
+                deadline: float | None = None) -> list[str]:
         """What may come next after ctx, before any key ("联想"): the most likely next tokens of standard
         characters, and the best `second` of them each followed by its best 3; best k by log-prob.
         Evaluated in eval/predict_eval.py."""
+        start = time.monotonic()
         kv, lp, _ = self.s.prefix(ctx)
         top = lp[self.han].topk(first)
         ids, s1 = self.han[top.indices].tolist(), top.values.tolist()
         out = [(self.s.tok.decode([t]), s) for t, s in zip(ids, s1)]
         n = min(second, len(ids))
+        # The extension costs another forward pass. Reserve 4 ms for decoding and IPC.
+        # A two-token log probability cannot beat its own first token.
+        now = time.monotonic()
+        if deadline is not None and deadline - now < max(0.012, now - start) + 0.004:
+            n = 0
         if n:
             cache = DynamicCache(ddp_cache_data=[(kk.expand(n, -1, -1, -1), vv.expand(n, -1, -1, -1)) for kk, vv in kv],
                                  config=self.s.model.config)
