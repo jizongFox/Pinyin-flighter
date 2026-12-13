@@ -75,6 +75,11 @@ def overview(rows, samples, predictions, attribution):
     print(f"打分非缓存中位/P95/P99：{latencies(decisions)}；晚回复 {sum(r.get('used') is False for r in decisions)}；"
           f"缓存命中 {sum(r.get('cache') is True for r in decisions)}")
     print(f"联想中位/P95/P99：{latencies(forecasts)}；晚回复 {sum(r.get('used') is False for r in forecasts)}")
+    statuses = {'matched', 'no_commit', 'no_message', 'draft_mismatch', 'unavailable', 'terminal',
+                'no_focus', 'unsupported_field', 'no_caret', 'no_body', 'changed_focus', 'read_error'}
+    reasons = Counter(r['dialogue_status'] for r in forecasts if r.get('dialogue_status') in statuses)
+    if reasons:
+        print('对话上下文：', dict(reasons))
     skipped = Counter(r.get("reason") if r.get("reason") in ("late", "model loading") else "其他"
                       for r in by_event["skipped"])
     print(f"跳过原因：{dict(skipped)}")

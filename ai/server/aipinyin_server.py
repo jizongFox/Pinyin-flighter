@@ -97,13 +97,26 @@ class DialogueReader:
             self.proc = subprocess.Popen(['/usr/bin/python3', '-B', str(AI / 'server/dialogue.py'),
                                           str(child.fileno()), *apps], pass_fds=(child.fileno(),))
 
-    def read(self):
+    def begin(self):
         self.sequence += 1
         token = str(self.sequence).encode()
         try:
             self.sock.setblocking(False)
+            while True:
+                try:
+                    self.sock.recv(2048)
+                except BlockingIOError:
+                    break
             self.sock.send(token)
-            end = time.monotonic() + 0.010
+            return token
+        except OSError:
+            return None
+
+    def finish(self, token):
+        if token is None:
+            return None, 'channel_busy'
+        try:
+            end = time.monotonic() + 0.004
             while time.monotonic() < end:
                 self.sock.settimeout(max(0, end - time.monotonic()))
                 reply = self.sock.recv(2048)
@@ -111,11 +124,13 @@ class DialogueReader:
                     break
                 key, _, data = reply.partition(b' ')
                 if key == token:
-                    pair = json.loads(data)
-                    return (pair, 'matched' if pair else 'no_message')
+                    result = json.loads(data)
+                    if isinstance(result, str):
+                        return None, result
+                    return (result, 'matched' if result else 'no_message')
         except (OSError, ValueError):
             pass
-        return None, 'unavailable'
+        return None, 'read_timeout'
 
     def close(self):
         self.sock.close()
@@ -133,6 +148,7 @@ class Service:
         self.log_text = log_text
         self.dialogue = None
         self.last_commit = None
+        self.dialogue_snapshot = None
         self.scorer: Scorer | None = None
         self.loading: asyncio.Future | None = None
         self.last_used = time.monotonic()
@@ -370,7 +386,7 @@ class Service:
                 logger.exception("generation after the reply failed")
                 self.record("error", error=f"after reply: {type(e).__name__}: {e}")
 
-    def predict(self, line: str, trace: str | None = None) -> str:
+    def predict(self, line: str, trace: str | None = None, precommit: str = '') -> str:
         """AIPP: what may come next after the context."""
         self.last_used = time.monotonic()
         f = line.rstrip("\n").split("\t")
@@ -394,8 +410,11 @@ class Service:
         peer = ''
         reason = 'no_commit'
         last, self.last_commit = self.last_commit, None
+        if precommit and (not last or ctx.endswith(precommit)):
+            last = (time.monotonic(), precommit)
         if self.dialogue and last and time.monotonic() - last[0] < 0.1 and ctx.endswith(last[1]) and last[1]:
-            pair, reason = self.dialogue.read()
+            pair, reason = self.dialogue_snapshot or (None, 'unavailable')
+            self.dialogue_snapshot = None
             if pair:
                 message, draft = pair
                 # Many frontends apply the commit only after the key event returns.
@@ -526,8 +545,30 @@ class Service:
             if line.startswith(b"AIPC\t"):
                 self.commit(line.decode("utf-8", "replace"))
             elif line:
+                request = line.decode("utf-8", "replace")
+                raw = request
+                if raw.startswith('AIPT\t') and '\t' in raw[5:]:
+                    raw = raw[raw.index('\t', 5) + 1:]
+                dialogue_token = self.dialogue.begin() if self.dialogue and raw.startswith(('AIP3\t', 'AIP4\t')) else None
+                precommit = ''
+                if self.dialogue and line.startswith((b'AIPP\t', b'AIPY\t', b'AIPT\t')):
+                    previous = self.last_commit
+                    await asyncio.sleep(0.008)
+                    current = self.last_commit
+                    if current and time.monotonic() - current[0] < 0.2:
+                        precommit = current[1]
+                    elif previous and time.monotonic() - previous[0] < 0.2:
+                        precommit = previous[1]
                 try:
-                    reply = self.request(line.decode("utf-8", "replace"))
+                    trace, body = None, request
+                    if body.startswith('AIPT\t'):
+                        trace, _, body = body[5:].partition('\t')
+                    if self.dialogue and precommit and body.startswith(('AIPP\t', 'AIPY\t')):
+                        reply = self.predict(body, trace, precommit)
+                    else:
+                        reply = self.request(request)
+                    if dialogue_token:
+                        self.dialogue_snapshot = self.dialogue.finish(dialogue_token)
                 except Exception as e:  # keep serving; the client falls back to Rime's order
                     logger.exception("scoring failed")
                     self.record("error", error=f"{type(e).__name__}: {e}")

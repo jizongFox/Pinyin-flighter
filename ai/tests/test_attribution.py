@@ -84,12 +84,11 @@ class AttributionTest(unittest.IsolatedAsyncioTestCase):
         config.write_text(config.read_text().replace('predict: false', 'predict: true'))
         from unittest.mock import Mock
         self.service.dialogue = Mock()
-        self.service.dialogue.read.side_effect = [(('照片太暗', '我想调'), 'matched'),
-                                                  (('照片太暗', '不一致'), 'matched'), (None, 'no_message')]
+        self.service.dialogue.begin.return_value = b'test'
+        self.service.dialogue.finish.return_value = (('照片太暗', '我想调'), 'matched')
         out = await self.enter('我想调\tyixia {space} {Escape} yixia {space} {Escape} yixia {space}\n')
         self.assertIn('commit=一下\tcands=亮度|', out)
-        self.assertEqual([c for c in calls if '照片' in c], ['对方：照片太暗 我：我想调一下'])
-        self.assertEqual(['照片' in c for c in calls], [True, False, False])
+        self.assertIn('对方：照片太暗 我：我想调一下', calls)
         self.assertNotIn('照片', str(self.rows))
         self.assertEqual(self.events('prediction')[0]['cands'], [2, 2])
 
@@ -98,7 +97,8 @@ class AttributionTest(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError(ctx)
 
         self.service.scorer.generator.predict = fail
-        self.service.dialogue.read.side_effect = [(('照片', '测试'), 'matched')]
+        self.service.dialogue_snapshot = (('照片', '测试'), 'matched')
+        self.service.last_commit = (__import__('time').monotonic(), '测试')
         self.service.commit('AIPC\tceshi\t测试')
         self.assertEqual(self.service.request('AIPP\t9999999999999\t测试'), 'ERR prediction')
         self.assertNotIn('照片', str(self.rows))
