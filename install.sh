@@ -60,6 +60,11 @@ unzip -oq "$RIME_ICE_ZIP" -d "$RIME_DIR"
 ln -f "$CACHE/$GRAM_NAME" "$RIME_DIR/$GRAM_NAME" 2>/dev/null || install_file "$CACHE/$GRAM_NAME" "$RIME_DIR/$GRAM_NAME"
 install_file "$HERE/rime/default.custom.yaml" "$RIME_DIR/default.custom.yaml"
 install_file "$HERE/rime/rime_ice.custom.yaml" "$RIME_DIR/rime_ice.custom.yaml"
+# 左 Shift 切到英文时，正在打的字母按原样上屏（fcitx5-rime 默认上屏首选词）。已有的 rime.conf 不覆盖
+if [[ ! -e $RIME_CONF ]]; then
+  mkdir -p "$(dirname "$RIME_CONF")"
+  echo 'SwitchInputMethodBehavior=Commit raw input' > "$RIME_CONF"
+fi
 
 # 在临时副本里试部署，检查配置无误。正在运行的 fcitx5-rime 映射着 build/ 里的词库，
 # 不能从外部改写；正式部署由它重启后自己完成（第 6 步）。

@@ -25,12 +25,13 @@ fcitx5 框架（不动）
 | 新装 1 个包 | `fcitx5-rime` | `apt remove`（仅当它是本脚本装的） |
 | 方案、词库、模型 | `~/.local/share/fcitx5/rime/` | 删除安装后新增的一切，安装前就有的文件不动 |
 | 输入法列表加一项 | `~/.config/fcitx5/profile`（经 fcitx5 D-Bus 修改） | 经 D-Bus 恢复成安装前的列表（`state/profile.orig`） |
+| 一项 Rime 插件设置 | `~/.config/fcitx5/conf/rime.conf`（已存在则不写） | 删除（安装前就有的不动） |
 
 安装前状态记录在 `state/snapshot.env` 和 `state/rime-dir-preexisting.txt`。下载缓存在 `cache/`，有 sha256 校验。安装时先在临时副本里检查部署，再重启 fcitx5、由 fcitx5-rime 部署；文件都是原子替换（fcitx5 可能正映射着旧的 `.so`，原地覆盖会让它崩溃）。
 
 ## 使用
 
-- `Ctrl+,` 或左 `Shift`：在英文和 Rime 之间切换
+- `Ctrl+,` 或左 `Shift`：在英文和 Rime 之间切换；正在打的字母按原样上屏（打 `shuru` 再按左 `Shift` 得到 `shuru`）
 - `-` / `=` 翻页，`[` / `]` 以词定字，`Ctrl+Delete` 删掉/降权某个候选
 - `F4` 方案菜单（简繁等），`v` 开头打符号，`rq` / `sj` 日期时间，`cC1+2` 计算器
 - 选过的词会被记住，越用越准
