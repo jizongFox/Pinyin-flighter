@@ -160,6 +160,38 @@ local function selected_fields(ctx, text)
   return source, seg.selected_index
 end
 
+-- s cut into exactly n standard syllables, each followed by a space; nil unless there is one way only.
+local function only_split(s, n)
+  local found, count = nil, 0
+  local function walk(from, left, code)
+    local rest = #s - from + 1
+    if count > 1 or rest < left or rest > 6 * left then return end
+    if left == 0 then
+      found, count = code, count + 1
+      return
+    end
+    for len = 1, math.min(6, rest) do
+      local syllable = s:sub(from, from + len - 1)
+      if SYLLABLES[syllable] then walk(from + len, left - 1, code .. syllable .. " ") end
+    end
+  end
+  walk(1, n, "")
+  return count == 1 and found or nil
+end
+
+-- Rime learns the words it offers itself. Teach it a picked generated one too, or that word would have
+-- to be picked as 〔AI〕 every time. The session stays open, as after Rime's own commits: a BackSpace
+-- within 3 seconds makes Rime forget it.
+local function learn(ctx, text, mem)
+  if selected_fields(ctx, text) ~= "generated" or not ctx.input:match("^[a-z]+$") then return end
+  local code = only_split(ctx.input, utf8.len(text))
+  if not code then return end
+  local entry = DictEntry()
+  entry.text, entry.custom_code = text, code
+  if mem.start_session then mem:start_session() end
+  mem:update_userdict(entry, 1, "")
+end
+
 local function init_trace(env, cfg)
   env.log_selected = cfg:get_bool("aipinyin/log_selected_candidate") == true
   if not env.log_selected then return end
@@ -209,6 +241,10 @@ function M.init(env)
       log.warning("aipinyin: typo correction off, cannot create a translator: " .. tostring(tran))
     end
   end
+  if env.gen then
+    local ok, mem = pcall(Memory, env.engine, env.engine.schema)
+    if ok then env.mem = mem else log.warning("aipinyin: cannot learn generated words: " .. tostring(mem)) end
+  end
   env.socket = os.getenv("AIPINYIN_SOCKET")
       or ((os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/aipinyin.sock")
   env.history, env.last_commit = "", 0
@@ -216,6 +252,10 @@ function M.init(env)
   env.notifier = env.engine.context.commit_notifier:connect(function(ctx)
     local now = os.time()
     local text = ctx:get_commit_text()
+    if env.mem then
+      local ok, err = pcall(learn, ctx, text, env.mem)
+      if not ok then log.warning("aipinyin learn: " .. tostring(err)) end
+    end
     if now - env.last_commit > env.idle then env.history = "" end
     env.history = tail(env.history .. text, env.ctx_chars)
     env.last_commit = now
@@ -245,6 +285,7 @@ end
 
 function M.fini(env)
   if env.notifier then env.notifier:disconnect() end
+  if env.mem and env.mem.disconnect then env.mem:disconnect() end
 end
 
 local function context_text(env)
@@ -516,7 +557,8 @@ end
 -- and space the first (unless predict_space_selects is false) and commit it (and predict again, up
 -- to predict_max_chain times in a row); Escape closes them; any other key closes them and then does
 -- what it always does (Enter, punctuation, letters, BackSpace reach the application or Rime as if
--- nothing had been shown).
+-- nothing had been shown). So do space and digits within predict_guard_ms: nobody reads the menu that
+-- fast, the key was meant as a plain space or digit.
 
 local function ends_with_han(s)
   local cp
@@ -562,6 +604,7 @@ local function predict(ctx, env)
   seg.tags = Set({ "prediction", "placeholder" })
   ctx.composition:push_back(seg)
   ctx.input = ""  -- compose again: the translators fill the new segment
+  env.shown_at = client.now_ms()
 end
 
 function P.init(env)
@@ -572,6 +615,7 @@ function P.init(env)
   env.timeout = cfg:get_int("aipinyin/predict_timeout_ms") or 50
   env.max_chain = cfg:get_int("aipinyin/predict_max_chain") or 3
   env.space_picks = cfg:get_bool("aipinyin/predict_space_selects") ~= false
+  env.guard, env.shown_at = cfg:get_int("aipinyin/predict_guard_ms") or 300, 0
   env.ctx_chars = cfg:get_int("aipinyin/context_chars") or 32
   env.idle = cfg:get_int("aipinyin/idle_reset_s") or 300
   env.socket = os.getenv("AIPINYIN_SOCKET")
@@ -614,7 +658,7 @@ function P.func(key, env)
     return 2
   end
   local pick = (env.key == "digit" and kc ~= 0x30) and kc - 0x31 or (env.key == "space" and env.space_picks) and 0 or nil
-  if pick and comp:back():get_candidate_at(pick) then
+  if pick and client.now_ms() - env.shown_at >= env.guard and comp:back():get_candidate_at(pick) then
     local n = env.commits
     env.picking = true
     ctx:select(pick)

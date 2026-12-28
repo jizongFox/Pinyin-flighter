@@ -13,6 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
 from generation_policy import GEN_RANK, display_indices, keep_generated  # noqa: E402
 
 
+CORRECTION_FLOOR = -12  # correction_min_margin in rime/aipinyin.yaml; logs before 2026-12-28 had none
+
+
 @dataclass(frozen=True)
 class Candidate:
     text: str
@@ -83,7 +86,7 @@ def build_menu(decision: dict, beta: float) -> tuple[Candidate | None, ...] | No
         same_prefix = len(cands[i].text) > 3 and cands[i].text[:-3] == own[0].text[:-3]
         if pos == 0 and isinstance(margin, (int, float)) and margin > 4 and (not initials or same_prefix):
             at = slots[0]
-        elif pos < 2:
+        elif pos < 2 and (not isinstance(margin, (int, float)) or margin >= CORRECTION_FLOOR):
             at = slots[1] if len(slots) > 1 else slots[-1] + 1
         else:
             break

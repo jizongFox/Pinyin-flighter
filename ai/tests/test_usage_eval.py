@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "eval"))
-from usage_eval import idle_runs, load_window, main, simulate_idle  # noqa: E402
+from usage_eval import idle_runs, load_window, main, overview, simulate_idle  # noqa: E402
 from usage_replay import attribute, build_menu, filter_menu, memory_replay, metrics  # noqa: E402
 from generation_policy import joint_generated  # noqa: E402
 from typo_profile import learn, load_profile, signature  # noqa: E402
@@ -127,6 +127,14 @@ class UsageTest(unittest.TestCase):
             self.assertNotIn("合成隐私文字", output.getvalue())
             self.assertNotIn(temp, output.getvalue())
 
+    def test_every_dialogue_status_is_counted(self):
+        rows = [event(n, "prediction", used=True, cands=["甲词"], ms=1, dialogue_status=s)
+                for n, s in enumerate(["no_focus", "read_timeout", "read_timeout", "a later status"])]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            overview(rows, [], [], {})
+        self.assertIn("对话上下文： {'no_focus': 1, 'read_timeout': 2, '其他': 1}", output.getvalue())
+
     def test_no_search_back_across_requests_or_restart(self):
         q = decision("jiaci", cands=candidates())
         c = picked("jiaci", "甲词")
@@ -168,8 +176,10 @@ class UsageTest(unittest.TestCase):
         self.assertIsNotNone(build_menu(d, 3))
 
     def test_correction_before_generation_and_displacement(self):
-        raw = candidates()[:1] + [{"text": "纠正", "rime_rank": 0, "lm": -11, "penalty": 8, "note": "changed"}]
-        q = decision("jiaci", cands=raw, margin=-17,
+        raw = candidates()[:1] + [{"text": "纠正", "rime_rank": 0, "lm": -6, "penalty": 8, "note": "changed"}]
+        hidden = decision("jiaci", cands=raw, margin=-12.1)[1]
+        self.assertEqual([x.text for x in build_menu(hidden, 3)], ["甲词"])
+        q = decision("jiaci", cands=raw, margin=-12,
                      generated={"cands": ["另乙"], "lm": [-22], "shown": [1], "shown_indices": [0]})
         c = picked("jiaci", "纠正", correction=True)
         sample = attribute([q, c])[0][0]

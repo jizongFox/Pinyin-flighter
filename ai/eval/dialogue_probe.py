@@ -178,7 +178,7 @@ def check_menu(samples, folder, path, source):
                         '我打算去': ('我打算', 'qu')}[draft]
         lines.append(f'对方：{peer} 我：{prefix}\t{keys} {{space}} 1\n')
     env = dict(os.environ, AIPINYIN_SOCKET=path)
-    env.setdefault('RIME_KEYS_GROUP_DELAY_MS', '120')
+    env.setdefault('RIME_KEYS_GROUP_DELAY_MS', '350')  # past predict_guard_ms
     proc = subprocess.run([source / 'rime_keys', rime, 'rime_ice'], input=''.join(lines), text=True,
                           capture_output=True, check=True, timeout=90, env=env)
     blocks = proc.stdout.strip().split('\n\n')

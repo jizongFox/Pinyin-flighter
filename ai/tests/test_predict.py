@@ -23,10 +23,14 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}")
 
 
-def run(script: list[str], sock: str, rime_dir: Path = EVAL / "rime_ai") -> list[list[dict]]:
-    """Per script line, per key group: {group, handled, commit, cands, ms}."""
+def run(script: list[str], sock: str, rime_dir: Path = EVAL / "rime_ai", delay_ms: int = 350,
+        comments: bool = False) -> list[list[dict]]:
+    """Per script line, per key group: {group, handled, commit, cands, ms}. The default pause between
+    groups is longer than predict_guard_ms, as when the predictions are read before picking one."""
+    env = dict(os.environ, AIPINYIN_SOCKET=sock, RIME_KEYS_GROUP_DELAY_MS=str(delay_ms),
+               **({"RIME_KEYS_COMMENTS": "1"} if comments else {}))
     out = subprocess.run([str(EVAL / "rime_keys"), str(rime_dir), "rime_ice"], input="\n".join(script) + "\n",
-                         capture_output=True, text=True, check=True, env=dict(os.environ, AIPINYIN_SOCKET=sock)).stdout
+                         capture_output=True, text=True, check=True, env=env).stdout
     res = []
     for block in out.strip("\n").split("\n\n"):
         rows = []
@@ -96,6 +100,25 @@ def main() -> None:
         worst = max(g["ms"] for g in (r[0][1], r[0][2], r[1][1], r[7][1]))
         check("committing with a prediction stays fast", worst < 100, f"slowest {worst:.0f} ms")
 
+        quick = run(["第11件事，我们明天\tkaihui {space} {space}", "第12件事，我们明天\tkaihui {space} 2"], sock, delay_ms=0)
+        check("space or a digit right after the commit: typed as such, closes them",
+              all(len(g[1]["cands"]) >= 3 and g[2]["handled"] == "0" and not g[2]["commit"] and not g[2]["cands"]
+                  for g in quick))
+
+        learned, undone = tmp / "rime_learned", tmp / "rime_undone"
+        ctx, word = "面团需要再次", "醒发"  # not in Rime's dictionary
+        for directory in (learned, undone):
+            shutil.copytree(EVAL / "rime_ai", directory, symlinks=True)
+        menu = lambda directory: run([f"{ctx}\txingfa"], sock, directory, comments=True)[0][0]["cands"]
+        before = menu(learned)
+        check("a word only the model knows is offered as 〔AI〕", f"{word} 〔AI〕" in before, str(before))
+        pick = before.index(f"{word} 〔AI〕") + 1
+        run([f"{ctx}\txingfa {pick}"], sock, learned)
+        after = menu(learned)
+        check("picked once: Rime offers it itself from then on", after[0] == word, str(after))
+        again = run([f"{ctx}\txingfa {pick} {{BackSpace}}"], sock, undone)
+        check("picked and deleted at once: not learned", again[0][1]["commit"] == word and menu(undone) == before)
+
         nospace = tmp / "rime_nospace"  # the same with predict_space_selects: false
         shutil.copytree(EVAL / "rime_ai", nospace, symlinks=True)
         yaml = nospace / "aipinyin.yaml"
@@ -137,6 +160,8 @@ def main() -> None:
     finally:
         srv.terminate()
         srv.wait(timeout=30)
+    if not failed:
+        shutil.rmtree(tmp)  # several copies of the Rime directory, about 450 MB each
     print("all passed" if not failed else f"{failed} failed")
     sys.exit(1 if failed else 0)
 

@@ -136,6 +136,7 @@ def prediction_scenario():
         ms = ic.key(ord(" "))
         pump(0.3)
         preds = list(panel.latest)
+        pump(0.2)  # past predict_guard_ms
         ic.key(ord(" "))
         pump(0.3)
         ic.key(ESCAPE)

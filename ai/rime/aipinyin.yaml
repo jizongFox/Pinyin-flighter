@@ -20,7 +20,7 @@ patch:
     correction: true
     correction_penalty: 8
     correction_first_margin: 4
-    # correction_min_margin: -10  # 可选，纠错得分落后原候选超过 10 分时不显示
+    correction_min_margin: -12   # 纠错得分落后原候选超过 12 分时不显示（按 15 天真实使用记录选定）
     # correction_penalty_fuzzy:  # zh/z、-ng/-n 类变体单独的扣分；不设则同 correction_penalty（试过减半，误纠更多）
     correction_min_len: 4        # 普通纠错的最短输入
     swap_initials: true          # 末尾三个简拼字母按反时尝试相邻换位，支持混合全拼
@@ -40,5 +40,6 @@ patch:
     predict_complete: false    # 输入 2–3 个字母后，在第 3 位提示匹配的上轮联想，需新版服务
     predict_max_candidates: 5   # 试用可设 3：在表情、繁简等过滤之后只保留 3 个可选项
     predict_space_selects: true  # false：空格不选联想词，而是关掉联想、照常输入空格
+    predict_guard_ms: 300        # 联想弹出后这段时间内按空格或数字不选词，照常输入（来不及看清，多半是连按）
     predict_timeout_ms: 50       # 超时就不显示联想
     predict_max_chain: 3

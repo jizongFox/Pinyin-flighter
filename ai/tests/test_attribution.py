@@ -107,7 +107,7 @@ class AttributionTest(unittest.IsolatedAsyncioTestCase):
     async def test_weak_correction_threshold(self):
         class CorrectionScores:
             prefixes = {}
-            margin = -11
+            margin = -13
 
             def ranked(self, _ctx, cands, ranks, _beta, penalties):
                 scores = [-50.0] * len(cands)
@@ -120,15 +120,14 @@ class AttributionTest(unittest.IsolatedAsyncioTestCase):
 
         scorer = self.service.scorer = CorrectionScores()
         config = self.rime / 'aipinyin.yaml'
-        config.write_text(config.read_text().replace('correction: false', 'correction: true')
-                          .replace('# correction_min_margin: -10', 'correction_min_margin: -10'))
-        for margin, context in [(-11, '我们讨论到'), (-10, '我们坚持到')]:
+        config.write_text(config.read_text().replace('correction: false', 'correction: true'))
+        for margin, context in [(-13, '我们讨论到'), (-12, '我们坚持到')]:
             scorer.margin = margin
             out = await self.enter(f'{context}\tzuohou\n')
             decision = self.events('decision')[-1]
             self.assertEqual(decision['margin'], margin)
             self.assertIn('cands=左后|', out)
-            self.assertEqual('cands=左后|最后|' in out, margin == -10, out)
+            self.assertEqual('cands=左后|最后|' in out, margin == -12, out)
 
     async def test_prefix_completion(self):
         class Predictor:
