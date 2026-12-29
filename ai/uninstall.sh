@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 撤销 ai/install.sh：停掉并删除后台服务，移除 Rime 过滤器，让 Rime 恢复原顺序。
-#   --purge  同时删除 ai/.venv 和 ai/models（约 10 GB，重装时需重新下载）
+#   --purge  同时删除 ai/.venv 和 ai/models（约 10 GB，重装时需重新下载），以及个人训练保存的文字和结果
 # 可重复运行。
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
@@ -9,6 +9,8 @@ UNIT="aipinyin.service"
 UNIT_FILE="$HOME/.config/systemd/user/$UNIT"
 
 [[ $EUID -ne 0 ]] || die "请用普通用户运行"
+
+"$AI/personal.sh" disable ${1:+"$1"}
 
 log "停止并删除后台服务 $UNIT"
 systemctl --user disable --now "$UNIT" >/dev/null 2>&1 || true

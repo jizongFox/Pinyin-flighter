@@ -1,0 +1,13 @@
+[Unit]
+Description=aipinyin: weekly training on the user's own text, while nobody uses the computer
+Documentation=file://@AI@/README.md
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=@AI@/.venv/bin/python @AI@/server/personal.py
+Environment=HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+Nice=15
+# 75: due, but someone is using the computer or the GPU is full. (Calling 75 a success would stop the retries.)
+RestartForceExitStatus=75
+RestartSec=15min

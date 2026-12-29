@@ -230,7 +230,7 @@ function M.init(env)
   env.gen_min = cfg:get_int("aipinyin/generate_min_len") or 4
   env.gen_penalty = tostring(tonumber(cfg:get_string("aipinyin/generate_penalty") or "") or 2)
   env.gen_max = tostring(cfg:get_int("aipinyin/generate_max") or 2)
-  env.predict_limit = cfg:get_int("aipinyin/predict_max_candidates") or 5
+  env.predict_limit = cfg:get_int("aipinyin/predict_max_candidates") or 7
   env.complete = cfg:get_bool("aipinyin/predict_complete") == true
   init_trace(env, cfg)
   if cfg:get_bool("aipinyin/correction") ~= false and client then
@@ -514,12 +514,12 @@ end
 
 function M.func(input, env)
   local seg = env.engine.context.composition:back()
-  if env.predict_limit == 3 and seg and seg:has_tag("prediction") then
-    -- This filter follows the emoji/variant filters and precedes the final uniquifier.
-    -- Limit the menu here, so both the panel and numeric selection see the same candidates.
+  if seg and seg:has_tag("prediction") then
+    -- This filter follows the emoji/variant filters and precedes the final uniquifier. Words only, no emoji,
+    -- and no more than fit on the page: the panel and numeric selection see the same candidates.
     local seen, n = {}, 0
     for cand in input:iter() do
-      if not seen[cand.text] then
+      if not seen[cand.text] and han_only(cand.text) then
         seen[cand.text] = true
         n = n + 1
         yield(cand)

@@ -128,10 +128,16 @@ def main() -> None:
         check("predict_space_selects: false: space passes through, closes them", off[0][1]["cands"]
               and off[0][3]["handled"] == "0" and not off[0][3]["cands"] and not off[0][3]["commit"])
 
+        full = run([f"第{n}件事，我们明天\tkaihui {{space}} {key}" for n, key in ((13, 7), (14, 8))], sock)
+        words = full[0][1]["cands"]
+        check("seven different words, no emoji", len(words) == len(set(words)) == 7 and all("\u4e00" <= c <= "\u9fff" for w in words for c in w), str(words))
+        check("7 commits the seventh; 8 is typed as such", full[0][2]["commit"] == words[6]
+              and full[1][2]["handled"] == "0" and not full[1][2]["commit"] and not full[1][2]["cands"])
+
         limited = tmp / "rime_three"
         shutil.copytree(EVAL / "rime_ai", limited, symlinks=True)
         yaml = limited / "aipinyin.yaml"
-        yaml.write_text(yaml.read_text(encoding="utf-8").replace("predict_max_candidates: 5", "predict_max_candidates: 3"),
+        yaml.write_text(yaml.read_text(encoding="utf-8").replace("predict_max_candidates: 7", "predict_max_candidates: 3"),
                         encoding="utf-8")
         keys = ["我们明天\tkaihui {space} 1 {space}", "稍后见，我们明天\tkaihui {space} 4"]
         three, outside = run(keys, sock, limited)

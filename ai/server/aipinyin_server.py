@@ -21,7 +21,7 @@ Protocol (one message per connection, UTF-8, tab-separated, newline-terminated):
                                                       [\t <request id or empty>]]
             With the request-id field present, there is no heuristic fallback. No reply.
   predict: AIPP \t <deadline_ms> \t <context>   ("联想", after a commit, before any key)
-     reply: up to 5 texts that may come next, tab-separated (may be empty); or "ERR <reason>"
+     reply: up to 7 texts that may come next, tab-separated (may be empty); or "ERR <reason>"
 rank is the candidate's position in Rime's list (0 = Rime's first choice). penalty is subtracted from
 the score (a typo correction pays one); note says where a candidate came from (the corrected pinyin
 for a correction, empty otherwise); input is what was typed. All three only feed scoring and the log.
@@ -47,6 +47,7 @@ import subprocess
 import sys
 import time
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -55,6 +56,7 @@ from loguru import logger
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from generator import Generator, Lattice  # noqa: E402
+import personal  # noqa: E402
 from completion import spelling  # noqa: E402
 from generation_policy import GEN_RANK, POLICIES, joint_generated  # noqa: E402
 from scorer import Scorer  # noqa: E402
@@ -138,6 +140,7 @@ class Service:
         self.dialogue: DialogueReader | None = None
         self.typed: deque[tuple[float, str | None, str]] = deque(maxlen=64)  # (when, conversation, text) of commits
         self.offered: tuple[float, list[str], bool] | None = None  # the last prediction: when, words, used the dialogue
+        self.refresh = None  # called about once a minute with the loaded scorer
         self.scorer: Scorer | None = None
         self.loading: asyncio.Future | None = None
         self.last_used = time.monotonic()
@@ -190,6 +193,8 @@ class Service:
                 torch.cuda.empty_cache()
                 logger.info("idle for {:.0f} min, model unloaded", self.idle_s / 60)
                 self.record("service", what="model unloaded (idle)")
+            elif self.scorer is not None and self.refresh:
+                self.refresh(self.scorer)
 
     # --- requests ------------------------------------------------------------------------
 
@@ -406,7 +411,8 @@ class Service:
         elif status == "ready":
             status = "no_draft"
         try:
-            cands = gen.predict(ctx, deadline=deadline / 1000) if ctx else []
+            with self.personally():
+                cands = gen.predict(ctx, deadline=deadline / 1000) if ctx else []
             reply = '\t'.join(f'{word}:{spelling(word)}' for word in cands) if f[0] == 'AIPY' else '\t'.join(cands)
         except Exception:
             if not draft:
@@ -426,8 +432,24 @@ class Service:
         self.record("prediction", ctx=logged(ctx), cands=[logged(c) for c in cands], ms=round(ms, 1),
                     **({"dialogue": bool(draft), "dialogue_status": status} if self.dialogue else {}),
                     **({"conversation": dialogue["conversation"]} if draft else {}),
+                    **({"personal": True} if getattr(self.scorer, "personal", None) else {}),
                     slack_ms=slack, used=slack >= 0, **({"trace": trace} if trace else {}))
         return reply
+
+    @contextmanager
+    def personally(self):
+        """The model with the personal addition, if there is one. What it computes for a context is of no use to
+        the ranking, which goes on without the addition, so it gets a store of its own."""
+        addition = getattr(self.scorer, "personal", None)
+        if addition is None:
+            yield
+            return
+        shared, self.scorer.prefixes = self.scorer.prefixes, OrderedDict()
+        try:
+            with addition.on():
+                yield
+        finally:
+            self.scorer.prefixes = shared
 
     def draft(self, dialogue: dict, ctx: str) -> str:
         """What was typed into this conversation since the last message was sent, if ctx ends with it."""
@@ -602,11 +624,27 @@ async def serve(args: argparse.Namespace) -> None:
 
     warmed = False
 
+    def use_personal(scorer: Scorer) -> None:
+        """Load the personal addition if there is one that is not loaded yet."""
+        try:
+            changed = args.personal.stat().st_mtime_ns
+            if changed != getattr(scorer, "personal_file", None):
+                scorer.personal_file = changed
+                scorer.personal = personal.load(args.personal, scorer.model, Path(args.model).name)
+                logger.info("predictions use the personal addition")
+        except FileNotFoundError:
+            scorer.personal = scorer.personal_file = None
+        except Exception as e:  # predictions go on without it
+            scorer.personal = None
+            logger.warning("the personal addition cannot be used: {}", type(e).__name__)
+
     def load() -> Scorer:
         nonlocal warmed
         t = time.perf_counter()
         scorer = Scorer(args.model, device)
         scorer.generator = Generator(scorer)  # for AIP4
+        if args.personal:
+            use_personal(scorer)
         warm_up(scorer, args.beta, reload=warmed and args.fast_reload and device == "cuda")
         warmed = True
         logger.info("model {} on {} loaded in {:.1f}s", Path(args.model).name, device, time.perf_counter() - t)
@@ -617,6 +655,8 @@ async def serve(args: argparse.Namespace) -> None:
                       correction_profile=load_profile(args.correction_profile) if args.correction_profile else frozenset())
     service.record("service", what="start", model=Path(args.model).name, beta=args.beta, log_text=args.log_text,
                    policy=args.generation_policy, idle_unload_min=args.idle_unload_min)
+    if args.personal:
+        service.refresh = use_personal
     service.ensure_loaded()
     idle_task = asyncio.create_task(service.unload_when_idle())
     sock = Path(args.socket)
@@ -661,6 +701,8 @@ def main() -> None:
     p.add_argument("--correction-profile", type=Path, help="optional local edit preferences from typo_eval_profile.py")
     p.add_argument("--dialogue", action="store_true",
                    help="predict from the last reply too when an OpenCode conversation is on screen (terminal or Orca)")
+    p.add_argument("--personal", type=Path, default=os.environ.get("AIPINYIN_PERSONAL") or None,
+                   help="predict with this addition to the model, trained by personal.py (default: $AIPINYIN_PERSONAL)")
     p.add_argument("--log-dir", type=Path, default=state / "aipinyin")
     p.add_argument("--log-text", action=argparse.BooleanOptionalAction, default=True,
                    help="write context, candidates and committed text to the decision log (else only lengths)")

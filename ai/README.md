@@ -5,7 +5,7 @@
 - **重排**：前 20 个候选里能拼出整段拼音的汉字候选，连同**你刚才上屏的文字**（最近 32 个字）交给本机的小语言模型，按“接在上文后面哪个最通顺”重新排序。
 - **纠错**：对输入做一处修改（漏、多、按错相邻键、颠倒一个字母）得到的、能切成标准音节的拼音，用 Rime 自己的翻译器查出首选，和原候选一起交给模型打分；把握大时放第 1 位，有可能时放第 2 位，后面标出纠正后的拼音，如 `最后〔zuihou〕`。
 - **生成（试用）**：模型按拼音直接写出 Rime 没给的文字，和 Rime 的候选按同一个分数排序，最多 2 个，标 `〔AI〕`。
-- **联想**：用空格或数字键上屏后，不打字就显示模型猜的接下来 5 个词，空格选第 1 个、1–5 选对应的；其他键照常起作用。
+- **联想**：用空格或数字键上屏后，不打字就显示模型猜的接下来 7 个词，空格选第 1 个、1–7 选对应的；其他键照常起作用。
 
 ```
 按键 → fcitx5 → fcitx5-rime → librime（雾凇拼音 + 万象语法模型）
@@ -108,13 +108,13 @@ Rime 只能从词库里组词，长句常常只有一个整句候选，重排无
 
 ## 联想
 
-用空格或数字键上屏、且上屏文字以汉字结尾时，服务按上文（含刚上屏的字）给出接下来最可能的 5 个词（`AIPP` 请求，超时 50 ms）：模型下一个 token 的前 10 个（只取规范汉字），以及前 5 个各接最可能的 3 个，按概率取前 5。Ubuntu 没有打包 librime-predict，做法与它相同、全在 Lua 里：上屏后在输入末尾放一个打了 `prediction`、`placeholder` 标签的空段（librime 1.16 会保留并翻译这种段），由 `lua_translator@*aipinyin*predict_translator` 给出联想词。
+用空格或数字键上屏、且上屏文字以汉字结尾时，服务按上文（含刚上屏的字）给出接下来最可能的 7 个词（`AIPP` 请求，超时 50 ms）：模型下一个 token 的前 10 个（只取规范汉字），以及前 5 个各接最可能的 3 个，按概率取前 7，正好占满候选框一页。菜单里只放词，不放表情（以前约五分之一的菜单被表情占掉位置）。Ubuntu 没有打包 librime-predict，做法与它相同、全在 Lua 里：上屏后在输入末尾放一个打了 `prediction`、`placeholder` 标签的空段（librime 1.16 会保留并翻译这种段），由 `lua_translator@*aipinyin*predict_translator` 给出联想词。
 
 按键（`lua_processor@*aipinyin*predict_processor`，排在所有处理器最前）：
 
 | 联想显示时按 | 结果 |
 |---|---|
-| 空格（第 1 个）、1–5（对应的） | 上屏，并接着联想；连续最多 `predict_max_chain`（3）次，之后的空格就是普通空格。`predict_space_selects: false` 时空格不选词，归入下一行 |
+| 空格（第 1 个）、1–7（对应的） | 上屏，并接着联想；连续最多 `predict_max_chain`（3）次，之后的空格就是普通空格。`predict_space_selects: false` 时空格不选词，归入下一行 |
 | Esc | 只关掉联想 |
 | 其他任何键（回车、标点、字母、退格、0、Shift…） | 先关掉联想，再照常起作用：回车/退格交给程序，字母开始新输入，标点照常上屏 |
 
@@ -188,7 +188,7 @@ ai/.venv/bin/python ai/tests/test_usage_eval.py
 
 - 严格归因也不能确认每项都在面板可见：用同键相邻决策重建候选槽，不把未记录的窗口、缓存缺失或跳过当作负例。历史回放预测的是原选择在新顺序的位置，不能预测用户看到新菜单会选什么。
 - 诊断时可设 `log_selected_candidate: true`。新版服务用临时请求标识区分不同 Rime 会话的同键同词，同时记录 librime 直接看到的来源和菜单索引。分段合成、找不到请求或超出关联时限时，不按文本猜测归因。旧协议继续可用；`--no-log-text` 仍不记录文字。
-- `predict_max_candidates: 3` 可试用较短联想菜单，限制作用在表情等过滤之后；默认 `5` 沿用原有行为，即模型出最多 5 个词，后续过滤可能额外插入表情。空格和连续次数仍由各自开关控制。
+- `predict_max_candidates` 是联想菜单的词数，默认 `7`（候选框一页），可改成 1–6 让菜单更短。空格和连续次数仍由各自开关控制。
 - 测试服务可用 `--generation-policy rime-second`（生成候选必须达到第二个整段原生候选的分数），或 `rime-second-and-short`（另对只有一个整段原生候选且少于 9 个拼音字母的输入按分差过滤）。未指定时为 `off`，仍按原规则显示 `〔AI〕`。这些选项只影响排序或展示，生成和打分照常计算。
 - 空闲释放对照使用现有的 `--idle-unload-min`，默认 30。需自定义日用服务时，用 `systemctl --user edit aipinyin.service` 在 drop-in 中清空并重写 `ExecStart`，保留原命令与参数，再加想试用的参数；先用 `systemctl --user cat aipinyin.service` 确认现有路径和参数。重启用户服务后生效，删除对应 override 后可恢复默认值。
 - CUDA 首次加载完整预热。同一进程空闲释放后，重新加载只预热一次排序、联想和逐键生成。加 `--no-fast-reload` 可以恢复每次完整预热。CPU 沿用完整预热。
@@ -212,6 +212,24 @@ ai/.venv/bin/python ai/tests/test_usage_eval.py
 运行 `ai/.venv/bin/python ai/eval/typing_replay.py --days 14` 可比较补全和长词提示机会。长词用至少三个字、六个拼音字母的历史输入近似。脚本分别回放重复长词的三字母前缀、连续上文中出现过的长词的四字母前缀。上文连续性按服务生命周期、时间间隔和上文末尾推测。只输出汇总，不建立日用词库。节省字母数假设提示一出现就选中，未扣除选词成本。
 
 独立对照（需要本机评测数据、已准备的 Rime 测试目录及模型，在隔离副本运行）：`ai/.venv/bin/python ai/eval/generation_filter_eval.py --policy rime-second-and-short`。依次启动两个测试服务，重放同一批键。每次只额外加载一个模型。不要把评测请求发给日用服务。
+
+### 用自己打过的字训练（可选）
+
+```bash
+ai/personal.sh enable [旧输入法历史.txt]   # 立刻训练一次（约 3 分钟），以后每周自动重新训练
+ai/personal.sh train                       # 现在就重新训练
+ai/personal.sh disable [--purge]           # 停用；--purge 同时删除保存的文字和训练结果
+```
+
+默认关闭。启用后，联想在所有窗口里都更像你会说的话；候选排序、纠错、生成仍用原模型。
+
+- **怎么练**（`server/personal.py`）：原模型的参数不动，在每层的 `mlp.down_proj` 旁加一个秩 16 的 LoRA，共约 370 万个参数（7 MB）。把打过的字按时间连起来，切成 220 字、重叠一半的小段，练习逐字往下猜，只过一遍。练第 2、3、4 遍时，新文字的命中率依次下降，因为模型开始死记旧内容。
+- **什么时候练**：每天把日志里新打的字存进 `ai/state/personal/typed.jsonl`（日志 14 天后会删，这份长期保留）；满一周后，等电脑 10 分钟没人用、显存空出 6 GB 时训练，不满足就 15 分钟后再看，练到一半有人回来就停。最多用最近 30 万字。
+- **怎么算更好**：最新的 3000 字不参与训练，用来考新旧两版（600 处，正确的词是否在 7 个联想里），新版答对更多才换上。正在运行的服务一分钟内自动换用。
+- **效果**：同一份没练过的文字，900 处里原模型答对 242（26.9%），训练后 307（34.1%）。每层加两处、五处分别是 304、305，没有更好；按打字节奏测，每次联想的计算从 31 ms 变成 33 ms，加五处则是 39 ms。训练后的模型给候选排序反而变差（首选 97.8% → 96.2%），所以只在联想时打开。
+- **试过没用的**：从历史里找出结尾相同的句子放进上文，对原模型只多 1.3 个百分点，训练后没有增益。最初的测试显示有明显增益，是因为截取的片段会碰到要猜的内容，修正后消失。直接按历史里接过什么来猜，命中率只有模型的三分之一左右。
+
+旧输入法历史是一行一次上屏、新的在前的文本（fcitx5 拼音的 `user.history` 导出后就是这样）。
 
 ### 结合对话的联想（可选）
 
@@ -237,11 +255,12 @@ ai/.venv/bin/python ai/tests/test_usage_eval.py
 | `server/scorer.py` | 打分：上文 KV 缓存，每个请求最多一次前向，单 token 候选直接查表 |
 | `server/generator.py` | 生成：按拼音约束的搜索（服务用逐键增量的 `Lattice`；整段束搜索 `Generator` 供评估对比） |
 | `server/aipinyin_server.py` | 服务：协议、缓存、截止时间、空闲释放、预热、日志 |
+| `server/personal.py`、`personal.sh` | 可选：用自己打过的字训练，以及加载训练结果 |
 | `server/dialogue.py` | 可选：找出屏幕上的 OpenCode 会话和它的上一条回复 |
 | `tools/show_log.py` | 查看决策日志和汇总 |
 | `rime/aipinyin.lua`、`rime/aipinyin_client.c`、`rime/aipinyin.yaml` | Rime 一侧 |
 | `rime/third_party/lua5.4/` | Lua 5.4.8 头文件（lua.org，sha256 已校验，MIT） |
-| `systemd/aipinyin.service.in` | 服务模板 |
+| `systemd/` | 服务和每周训练的模板 |
 | `setup_env.sh`、`requirements.lock.txt` | 固定版本的环境；模型固定到提交 `ea980cb`，权重 sha256 校验 |
 | `eval/` | 测试集构建（`build_dataset.py`、`typo_dataset.py`）、离线评估（`rerank_eval.py`、`analyze.py`）、错字方案对比（`typo_eval.py`）与调参（`tune_correction.py`）、直接生成（`gen_eval.py`、`incr_eval.py`）、联想（`predict_eval.py`）、端到端评估（`e2e_eval.py`）、Rime 命令行驱动（`rime_topk.c` 打拼音取候选，`rime_keys.c` 逐键检查上屏与候选） |
 | `tests/` | 服务测试、线上 fcitx5 测试、健康检查 |
@@ -252,10 +271,11 @@ ai/.venv/bin/python ai/tests/test_usage_eval.py
 
 ```bash
 .venv/bin/python tests/test_server.py                     # 协议、截止时间、纠错、生成、联想、日志、空闲释放与重载（53 项）
-.venv/bin/python tests/test_predict.py                    # 联想、学词与简拼换位（真实 librime + 测试服务，28 项）
+.venv/bin/python tests/test_predict.py                    # 联想、学词与简拼换位（真实 librime + 测试服务，30 项）
 .venv/bin/python tests/test_usage_eval.py                 # 日志归因、回放、个性化纠错与空闲模拟（16 项，无需 GPU）
 eval/setup_rime.sh                                         # 准备干净的测试用 Rime 目录
 .venv/bin/python tests/test_attribution.py                # 已准备测试目录；真实 librime + 仿真评分器，无需 GPU
+.venv/bin/python tests/test_personal.py                   # 用自己的文字训练：随机迷你模型和假文字，只用 CPU（7 项）
 /usr/bin/python3 tests/test_dialogue.py --model            # 结合对话的联想：假桌面、临时数据库 + 真实 librime 和模型（4 项；不加 --model 则无需 GPU）
 .venv/bin/python eval/e2e_eval.py /run/user/$(id -u)/aipinyin.sock   # 真实 librime+Lua+服务，含错字集
 /usr/bin/python3 tests/live_fcitx_test.py                  # 通过正在运行的 fcitx5，读屏幕候选框（7 个场景，含错字、联想）

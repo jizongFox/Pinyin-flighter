@@ -136,7 +136,7 @@ class UsageTest(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             overview(rows, [], [], {})
         self.assertIn("对话上下文： {'matched': 1, 'no_window': 2, '其他': 1}", output.getvalue())
-        self.assertIn("在结合对话联想里：第 1 个 1/4 (25.0%)，前 3 个 2/4 (50.0%)", output.getvalue())
+        self.assertIn("在结合对话联想里：第 1 个 1/4 (25.0%)，前 3 个 2/4 (50.0%)，前 7 个 3/4 (75.0%)", output.getvalue())
         self.assertIn("在普通联想里：第 1 个 0/1 (0.0%)", output.getvalue())
 
     def test_no_search_back_across_requests_or_restart(self):

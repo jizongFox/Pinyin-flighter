@@ -86,7 +86,7 @@ def overview(rows, samples, predictions, attribution):
             guesses["结合对话" if r["predicted"].get("dialogue") else "普通"].append(r["predicted"].get("place"))
     for kind, places in guesses.items():
         print(f"下一个词（选中或自己打出）在{kind}联想里：第 1 个 {fraction(places.count(0), len(places))}，"
-              f"前 3 个 {fraction(sum(p in (0, 1, 2) for p in places), len(places))}")
+              + "，".join(f"前 {k} 个 {fraction(sum(p is not None and p < k for p in places), len(places))}" for k in (3, 7)))
     skipped = Counter(r.get("reason") if r.get("reason") in ("late", "model loading") else "其他"
                       for r in by_event["skipped"])
     print(f"跳过原因：{dict(skipped)}")

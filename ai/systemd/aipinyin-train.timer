@@ -1,0 +1,9 @@
+[Unit]
+Description=aipinyin: save newly typed text every day, train when a week has passed
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

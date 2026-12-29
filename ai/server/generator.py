@@ -74,7 +74,7 @@ class Generator:
         self.han = torch.tensor(sorted(set(itertools.chain(*self.table.values()))), device=scorer.device)
 
     @torch.inference_mode()
-    def predict(self, ctx: str, k: int = 5, first: int = 10, second: int = 5, *,
+    def predict(self, ctx: str, k: int = 7, first: int = 10, second: int = 5, *,
                 deadline: float | None = None) -> list[str]:
         """What may come next after ctx, before any key ("联想"): the most likely next tokens of standard
         characters, and the best `second` of them each followed by its best 3; best k by log-prob.

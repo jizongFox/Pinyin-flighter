@@ -6,7 +6,7 @@
 // {Session1} and {Session2} switch between two independent Rime sessions for this line.
 // Anything else is typed character by character. After each group it prints
 //   group \t handled=<1/0 per key: 0 = Rime let it through to the application> \t commit=<text>
-//   \t cands=<first 6, '|'-separated> \t ms=<time for the group, including fetching the candidates>
+//   \t cands=<first 7, '|'-separated> \t ms=<time for the group, including fetching the candidates>
 // and an empty line after each script line. RIME_KEYS_COMMENTS: each candidate followed by its comment.
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
       if (commit.text) api->free_commit(&commit);
       RIME_STRUCT(RimeContext, ctx);
       if (api->get_context(s, &ctx)) {
-        for (int i = 0; i < ctx.menu.num_candidates && i < 6; ++i) {
+        for (int i = 0; i < ctx.menu.num_candidates && i < 7; ++i) {
           printf("%s%s", i ? "|" : "", ctx.menu.candidates[i].text);
           const char* comment = ctx.menu.candidates[i].comment;
           if (comments && comment && *comment) printf(" %s", comment);

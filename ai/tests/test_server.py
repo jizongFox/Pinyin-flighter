@@ -126,7 +126,7 @@ def main() -> None:
               and r.split("\t")[2] != "late", r)
         r = send(sock, f"AIPP\t{time.monotonic() * 1000 + 5000:.0f}\t我们明天下午开会")
         preds = r.split("\t")
-        check("AIPP: up to 5 predictions, Chinese only", 1 <= len(preds) <= 5
+        check("AIPP: up to 7 predictions, Chinese only", 1 <= len(preds) <= 7
               and all(p and all("\u4e00" <= ch <= "\u9fff" for ch in p) for p in preds), r)
         send(sock, f"AIPC\t\t{preds[0]}", reply=False)
         check("AIPP past deadline skipped", send(sock, f"AIPP\t{time.monotonic() * 1000 - 1:.0f}\t我们") == "ERR late")
