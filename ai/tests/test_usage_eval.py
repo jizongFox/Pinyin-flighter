@@ -127,13 +127,17 @@ class UsageTest(unittest.TestCase):
             self.assertNotIn("合成隐私文字", output.getvalue())
             self.assertNotIn(temp, output.getvalue())
 
-    def test_every_dialogue_status_is_counted(self):
+    def test_every_dialogue_status_and_guess_is_counted(self):
         rows = [event(n, "prediction", used=True, cands=["甲词"], ms=1, dialogue_status=s)
-                for n, s in enumerate(["no_focus", "read_timeout", "read_timeout", "a later status"])]
+                for n, s in enumerate(["matched", "no_window", "no_window", "合成 text"])]
+        rows += [event(n, "commit", keys="jiaci", text="甲词", decision=None, predicted=dict(place=place, dialogue=dialogue))
+                 for n, (place, dialogue) in enumerate([(0, True), (2, True), (None, True), (4, True), (None, False)])]
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             overview(rows, [], [], {})
-        self.assertIn("对话上下文： {'no_focus': 1, 'read_timeout': 2, '其他': 1}", output.getvalue())
+        self.assertIn("对话上下文： {'matched': 1, 'no_window': 2, '其他': 1}", output.getvalue())
+        self.assertIn("在结合对话联想里：第 1 个 1/4 (25.0%)，前 3 个 2/4 (50.0%)", output.getvalue())
+        self.assertIn("在普通联想里：第 1 个 0/1 (0.0%)", output.getvalue())
 
     def test_no_search_back_across_requests_or_restart(self):
         q = decision("jiaci", cands=candidates())

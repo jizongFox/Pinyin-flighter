@@ -87,55 +87,44 @@ def setup_logging(log_dir: Path, rotation: str = "20 MB", retention: str = "14 d
 
 
 class DialogueReader:
-    """One private channel to the system Python AT-SPI reader. Never reuse an old reply."""
+    """Asks server/dialogue.py which conversation is on screen. It is never waited for: only an answer to the
+    latest question counts, and it has to be there already."""
 
-    def __init__(self, apps):
+    def __init__(self, loop: asyncio.AbstractEventLoop):
+        self.loop = loop
         self.sock, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
         self.sock.setblocking(False)
-        self.sequence = 0
+        self.question, self.asked_at, self.answer = 0, 0.0, {}
         with child:
-            self.proc = subprocess.Popen(['/usr/bin/python3', '-B', str(AI / 'server/dialogue.py'),
-                                          str(child.fileno()), *apps], pass_fds=(child.fileno(),))
+            self.proc = subprocess.Popen(["/usr/bin/python3", "-B", str(AI / "server/dialogue.py"), str(child.fileno())],
+                                         pass_fds=(child.fileno(),))
+        loop.add_reader(self.sock, self.receive)
 
-    def begin(self):
-        self.sequence += 1
-        token = str(self.sequence).encode()
+    def ask(self) -> None:
+        if time.monotonic() - self.asked_at < 0.5:
+            return
+        self.question, self.asked_at = self.question + 1, time.monotonic()
         try:
-            self.sock.setblocking(False)
-            while True:
-                try:
-                    self.sock.recv(2048)
-                except BlockingIOError:
-                    break
-            self.sock.send(token)
-            return token
+            self.sock.send(str(self.question).encode())
         except OSError:
-            return None
+            pass  # busy or gone: its last answer no longer counts
 
-    def finish(self, token):
-        if token is None:
-            return None, 'channel_busy'
+    def receive(self) -> None:
         try:
-            end = time.monotonic() + 0.004
-            while time.monotonic() < end:
-                self.sock.settimeout(max(0, end - time.monotonic()))
-                reply = self.sock.recv(2048)
-                if not reply:
-                    break
-                key, _, data = reply.partition(b' ')
-                if key == token:
-                    result = json.loads(data)
-                    if isinstance(result, str):
-                        return None, result
-                    return (result, 'matched' if result else 'no_message')
+            self.answer = json.loads(self.sock.recv(8192) or "null") or {}
         except (OSError, ValueError):
-            pass
-        return None, 'read_timeout'
+            self.answer = {}
+        if not self.answer:
+            logger.warning("the dialogue reader stopped; predictions go on without it")
+            self.loop.remove_reader(self.sock)
 
-    def close(self):
+    def current(self) -> dict:
+        return self.answer if self.answer.get("question") == self.question else {"status": "pending"}
+
+    def close(self) -> None:
+        self.loop.remove_reader(self.sock)
         self.sock.close()
-        if self.proc.poll() is None:
-            self.proc.terminate()
+        self.proc.terminate()
         self.proc.wait()
 
 
@@ -146,9 +135,9 @@ class Service:
                  cache_size: int = 4096, generation_policy: str = "off", correction_profile=frozenset()):
         self.load, self.beta, self.ctx_chars, self.idle_s = load, beta, ctx_chars, idle_s
         self.log_text = log_text
-        self.dialogue = None
-        self.last_commit = None
-        self.dialogue_snapshot = None
+        self.dialogue: DialogueReader | None = None
+        self.typed: deque[tuple[float, str | None, str]] = deque(maxlen=64)  # (when, conversation, text) of commits
+        self.offered: tuple[float, list[str], bool] | None = None  # the last prediction: when, words, used the dialogue
         self.scorer: Scorer | None = None
         self.loading: asyncio.Future | None = None
         self.last_used = time.monotonic()
@@ -253,6 +242,8 @@ class Service:
         if isinstance(parsed, str):
             return parsed
         deadline, inp, ctx, entries, gen = parsed
+        if self.dialogue:
+            self.dialogue.ask()  # answered by the time this word is committed
         if self.correction_profile:
             entries = [(r, adjusted_penalty(self.correction_profile, inp, note, p), note, c)
                        for r, p, note, c in entries]
@@ -386,7 +377,7 @@ class Service:
                 logger.exception("generation after the reply failed")
                 self.record("error", error=f"after reply: {type(e).__name__}: {e}")
 
-    def predict(self, line: str, trace: str | None = None, precommit: str = '') -> str:
+    def predict(self, line: str, trace: str | None = None) -> str:
         """AIPP: what may come next after the context."""
         self.last_used = time.monotonic()
         f = line.rstrip("\n").split("\t")
@@ -407,46 +398,44 @@ class Service:
             self.record("skipped", reason="model loading", what="predict", ctx=self.text(ctx))
             return "ERR loading"
         t = time.perf_counter()
-        peer = ''
-        reason = 'no_commit'
-        last, self.last_commit = self.last_commit, None
-        if precommit and (not last or ctx.endswith(precommit)):
-            last = (time.monotonic(), precommit)
-        if self.dialogue and last and time.monotonic() - last[0] < 0.1 and ctx.endswith(last[1]) and last[1]:
-            pair, reason = self.dialogue_snapshot or (None, 'unavailable')
-            self.dialogue_snapshot = None
-            if pair:
-                message, draft = pair
-                # Many frontends apply the commit only after the key event returns.
-                if draft.endswith(last[1]) and ctx.endswith(draft):
-                    peer = message
-                elif ctx.endswith((draft + last[1])[-self.ctx_chars:]):
-                    peer, draft = message, draft + last[1]
-                if peer:
-                    ctx = f'对方：{peer[-64:]} 我：{draft[-self.ctx_chars:]}'
-                else:
-                    reason = 'draft_mismatch'
+        dialogue = self.dialogue.current() if self.dialogue else {}
+        status = dialogue.get("status")
+        draft = self.draft(dialogue, ctx) if status == "ready" else ""
+        if draft:
+            status, ctx = "matched", f"对方：{dialogue['reply']} 我：{draft}"
+        elif status == "ready":
+            status = "no_draft"
         try:
             cands = gen.predict(ctx, deadline=deadline / 1000) if ctx else []
             reply = '\t'.join(f'{word}:{spelling(word)}' for word in cands) if f[0] == 'AIPY' else '\t'.join(cands)
         except Exception:
-            if not peer:
+            if not draft:
                 raise
-            self.record('error', error='dialogue prediction failed')
-            return 'ERR prediction'
+            self.record("error", error="prediction with dialogue failed")  # the exception may quote the reply
+            return "ERR prediction"
         finally:
-            if peer:
+            if draft:
                 self.scorer.prefixes.pop(ctx, None)
         ms = (time.perf_counter() - t) * 1000
         slack = round(deadline - time.monotonic() * 1000, 1)
         self.recent.append({"t": time.monotonic(), "cands": cands, "ranks": list(range(len(cands))),
                             "notes": [""] * len(cands), "order": list(range(len(cands))), "used": slack >= 0,
                             "gens": {}, "kind": "prediction", "trace": trace})
-        logged = len if peer else self.text
+        self.offered = (time.monotonic(), cands, bool(draft)) if slack >= 0 else None
+        logged = len if draft else self.text
         self.record("prediction", ctx=logged(ctx), cands=[logged(c) for c in cands], ms=round(ms, 1),
-                    **({'dialogue': bool(peer), 'dialogue_status': reason} if self.dialogue else {}),
+                    **({"dialogue": bool(draft), "dialogue_status": status} if self.dialogue else {}),
+                    **({"conversation": dialogue["conversation"]} if draft else {}),
                     slack_ms=slack, used=slack >= 0, **({"trace": trace} if trace else {}))
         return reply
+
+    def draft(self, dialogue: dict, ctx: str) -> str:
+        """What was typed into this conversation since the last message was sent, if ctx ends with it."""
+        words = [text for when, conversation, text in self.typed
+                 if conversation == dialogue["conversation"] and when > dialogue["sent"]]
+        last = self.typed[-1] if self.typed else None
+        current = last and last[1] == dialogue["conversation"] and last[2] and ctx.endswith(last[2][-self.ctx_chars:])
+        return "".join(words)[-self.ctx_chars:] if current else ""
 
     def commit(self, line: str) -> None:
         """Attribute a committed text to the latest decision that offered it."""
@@ -455,7 +444,8 @@ class Service:
             return
         keys, text = f[1], f[2]
         if self.dialogue:
-            self.last_commit = time.monotonic(), text
+            self.typed.append((time.time(), self.dialogue.current().get("conversation"), text))
+        offered, self.offered = self.offered, None
         traced = len(f) == 6
         trace = f[5] if traced and TRACE_ID.fullmatch(f[5]) else None
         selection = None
@@ -522,7 +512,14 @@ class Service:
                             c["rime_first"] / c["matched"], c["changed"] / c["matched"])
         else:
             c["unmatched"] += 1
+        # Was this word, picked or typed, among those just predicted? A prediction with dialogue is logged without words.
+        guess = None
+        if offered and time.monotonic() - offered[0] < MATCH_WINDOW_S:
+            words = offered[1]
+            place = words.index(text) if text in words else next((i for i, w in enumerate(words) if text.startswith(w)), None)
+            guess = {"place": place, "dialogue": offered[2]}
         self.record("commit", keys=self.text(keys), text=self.text(text), decision=match,
+                    **({"predicted": guess} if guess else {}),
                     **({"selection": selection} if selection else {}),
                     **({"trace": trace, "attribution": "trace" if match else "unknown"} if traced else {}))
 
@@ -546,29 +543,8 @@ class Service:
                 self.commit(line.decode("utf-8", "replace"))
             elif line:
                 request = line.decode("utf-8", "replace")
-                raw = request
-                if raw.startswith('AIPT\t') and '\t' in raw[5:]:
-                    raw = raw[raw.index('\t', 5) + 1:]
-                dialogue_token = self.dialogue.begin() if self.dialogue and raw.startswith(('AIP3\t', 'AIP4\t')) else None
-                precommit = ''
-                if self.dialogue and line.startswith((b'AIPP\t', b'AIPY\t', b'AIPT\t')):
-                    previous = self.last_commit
-                    await asyncio.sleep(0.008)
-                    current = self.last_commit
-                    if current and time.monotonic() - current[0] < 0.2:
-                        precommit = current[1]
-                    elif previous and time.monotonic() - previous[0] < 0.2:
-                        precommit = previous[1]
                 try:
-                    trace, body = None, request
-                    if body.startswith('AIPT\t'):
-                        trace, _, body = body[5:].partition('\t')
-                    if self.dialogue and precommit and body.startswith(('AIPP\t', 'AIPY\t')):
-                        reply = self.predict(body, trace, precommit)
-                    else:
-                        reply = self.request(request)
-                    if dialogue_token:
-                        self.dialogue_snapshot = self.dialogue.finish(dialogue_token)
+                    reply = self.request(request)
                 except Exception as e:  # keep serving; the client falls back to Rime's order
                     logger.exception("scoring failed")
                     self.record("error", error=f"{type(e).__name__}: {e}")
@@ -648,8 +624,8 @@ async def serve(args: argparse.Namespace) -> None:
     server = await asyncio.start_unix_server(service.handle, path=str(sock))
     sock.chmod(0o600)
     logger.info("listening on {}; decision log in {}", sock, args.log_dir)
-    if args.dialogue_apps:
-        service.dialogue = DialogueReader(args.dialogue_apps)
+    if args.dialogue:
+        service.dialogue = DialogueReader(asyncio.get_running_loop())
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -683,7 +659,8 @@ def main() -> None:
     p.add_argument("--fast-reload", action=argparse.BooleanOptionalAction, default=True,
                    help="short CUDA warmup after idle unload in an already warmed process")
     p.add_argument("--correction-profile", type=Path, help="optional local edit preferences from typo_eval_profile.py")
-    p.add_argument('--dialogue-apps', nargs='+', help="process names for automatic focused-chat predictions, or '*' for all apps")
+    p.add_argument("--dialogue", action="store_true",
+                   help="predict from the last reply too when an OpenCode conversation is on screen (terminal or Orca)")
     p.add_argument("--log-dir", type=Path, default=state / "aipinyin")
     p.add_argument("--log-text", action=argparse.BooleanOptionalAction, default=True,
                    help="write context, candidates and committed text to the decision log (else only lengths)")

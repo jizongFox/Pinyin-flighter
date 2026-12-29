@@ -161,7 +161,7 @@ Rime 层的 `rime_ice.custom.yaml` 以 `__include: aipinyin:/patch?` 可选引�
 - `~/.local/state/aipinyin/decisions.jsonl`：每行一个 JSON，目录 700、文件 600，20 MB 轮转、保留 14 天、旧文件 gzip。后台线程写入，不拖慢回复。记录类型：
   - `decision`：输入、上文、候选（Rime 排名、扣分、纠正后的拼音、模型分数）、最终顺序、纠错候选领先多少分、是否改了首选、是否命中缓存、耗时、离截止时间还剩多少（为负说明客户端已放弃、用了 Rime 原顺序）。打字时每个按键一条。
   - `commit`：敲的键、上屏的字，以及它在最近一次决策里 AI 排第几、Rime 排第几、是不是纠错候选（由 Lua 在上屏时用一个只发不收、限时 20 ms 的消息告诉服务）。
-  - `prediction`：联想的上文、给出的词、耗时；上屏时 `commit` 里标出 `prediction` 和第几个。
+  - `prediction`：联想的上文、给出的词、耗时；上屏时 `commit` 里标出 `prediction` 和第几个，`predicted.place` 是这个词（选中或自己打出）在刚才的联想里排第几。
   - `skipped`（过期 / 模型加载中）、`service`、`error`。
 
 查看：
@@ -213,33 +213,22 @@ ai/.venv/bin/python ai/tests/test_usage_eval.py
 
 独立对照（需要本机评测数据、已准备的 Rime 测试目录及模型，在隔离副本运行）：`ai/.venv/bin/python ai/eval/generation_filter_eval.py --policy rime-second-and-short`。依次启动两个测试服务，重放同一批键。每次只额外加载一个模型。不要把评测请求发给日用服务。
 
-### 自动对话联想（实验性）
+### 结合对话的联想（可选）
 
-在服务启动参数中加 `--dialogue-apps '*'` 可对所有应用启用自动对话联想。也可以用 `--dialogue-apps chrome code wechat` 指定进程名。默认关闭。启用后照常输入中文，上屏时自动尝试结合对方最近一条消息预测下一词。无需复制内容，也没有额外按键。
+启动参数加 `--dialogue` 后，如果当前窗口是一个 OpenCode 会话，联想会同时参考 AI 上一条回复的末尾。默认关闭。例如同样打「我想调一下」，对方在说照片太暗时首个联想是「亮度」，在说训练不稳定时是「训练」。支持终端里的 OpenCode 和 Orca；其他窗口用普通联想，候选排序和纠错不受影响。
 
-服务通过系统 Python 的 AT-SPI 接口检查获得焦点的输入框。只接受附近有明确发言人标记的消息，例如标为 `assistant` 或「对方」的只读区域。读取上限为消息末尾 64 字和光标前 32 字。遇到密码框、选区、草稿不匹配、无法识别发言人或读取超过 10 ms 时，沿用普通联想。仅对本次预测使用对话，随后移除对应模型前缀缓存。该次 `prediction` 日志中的上文和候选只记长度，`dialogue_status` 记录是否匹配。普通输入和上屏仍遵循服务的日志设置。
+怎么认出会话（`server/dialogue.py`）：
 
-**多数应用里不起作用。** Chrome、VS Code 等 Chromium / Electron 应用默认不向 AT-SPI 提供页面内容，只有一个空窗口；要读到文字，应用须带 `--force-renderer-accessibility` 启动，会变慢，本机其他程序也能读到页面内容。终端文本缺少可靠边界，服务不解析。通过验证的只有 GTK 测试窗口和带上述参数的 Chrome 测试页。2026-12-13 至 12-28 日用开启期间，8061 次联想没有一次匹配到对话，每次联想的中位耗时却从 24 ms 增加到 33 ms，因此日用已关闭。
+- 终端：窗口标题是 `OC | 会话名`，按会话名到 OpenCode 的数据库里查。
+- Orca：标题是固定的，改读它保存的当前工作区和活动标签页。
 
-### 对话上下文验证
+会话重名、标签页不是 OpenCode 会话、还没有回复、或者结果没赶上时，一律用普通联想，原因记在 `dialogue_status`。
 
-日用输入法的上文来自 Rime 提交的文字。要评估上一轮回复的作用，可以在 GNOME Wayland 下从仓库根目录运行以下实验。需要系统 Python 的 PyGObject、GTK 4 和 AT-SPI。测试会短暂显示窗口，请让它保留焦点。
+读取的内容：只读打开 `~/.local/share/opencode/opencode.db`，取该会话最后一段回复的末尾 150 字和最近一次发消息的时间；Orca 另读 `~/.config/orca/` 里的标签页状态；活动窗口的标题向 AT-SPI 总线查询，每个应用最多等 50 ms。只在打字时查，最多每 0.5 秒一次，不监听应用。回复只在内存里用于这一次联想，用完就从模型缓存移除；该次 `prediction` 日志的上文和候选只记长度，另记会话编号。
 
-```bash
-/usr/bin/python3 ai/eval/dialogue_probe.py
-/usr/bin/python3 ai/eval/dialogue_probe.py --browser
-/usr/bin/python3 ai/eval/dialogue_probe.py --terminal
-/usr/bin/python3 ai/eval/dialogue_probe.py --model
-ai/eval/setup_rime.sh
-/usr/bin/python3 ai/eval/dialogue_probe.py --rime ai/eval
-ai/.venv/bin/python ai/tests/test_dialogue.py
-```
+效果：用真实输入回放 1900 个词，接下来的词出现在前 3 个联想里的比例从 18.2% 升到 23.9%（回复取 64 / 100 / 150 / 200 字为 22.9 / 23.3 / 23.9 / 23.8%；换成别的会话的回复是 20.0%）。对首选排序没有明显帮助，所以只用于联想。草稿只算发出上一条消息之后、在这个会话里打的字，混入别处的字会降到 21.3%。服务不等读取结果：连续快打 500 次全部赶上，空格键耗时不变（中位约 33 ms）。日用效果用 `eval/usage_eval.py` 看，它分开统计两种联想的命中率。
 
-`dialogue_probe.py` 仅查找自己创建的进程。GTK 窗口用标记为 `assistant` 的只读区域和 `draft` 输入框模拟对话，核对删改、光标移动、切到密码框和另一个没有消息的窗口。Chrome 模式使用临时用户目录、本地测试网页和 `--force-renderer-accessibility`。`test_dialogue.py` 在独立服务中用真实 Rime 和千问验证自动读取、话题变化、回退和日志字段。
-
-`--terminal` 会启动独立 Ptyxis 进程，等终端获得焦点后再输出带有“上一轮”和“草稿”标记的固定样例。该实验仅验证无障碍接口能否读取新输出及光标位置。真实终端聊天应用还需提供可靠的消息分界。
-
-`--model` 和 `--rime` 各自会额外加载一个离线模型，请逐个运行。它们只使用预设模拟对话，测试服务通过 `--no-log-text` 仅保存长度。模型对照使用 500 ms 预算，Rime 用测试目录中的时限。`--rime` 在提交前通过 `aipinyin_context` 注入上文，按数字 1 核对上屏。每组按键间隔默认 350 ms（须超过 `predict_guard_ms`，否则数字 1 不选词），可用 `RIME_KEYS_GROUP_DELAY_MS` 调整。脚本不会安装日用采集器。
+早先的做法是读输入框附近的文字，但 Chromium 类应用默认不提供页面内容，终端里又分不清是谁说的，日用两周 8061 次联想没有一次用上，已删除。
 
 ## 目录
 
@@ -248,6 +237,7 @@ ai/.venv/bin/python ai/tests/test_dialogue.py
 | `server/scorer.py` | 打分：上文 KV 缓存，每个请求最多一次前向，单 token 候选直接查表 |
 | `server/generator.py` | 生成：按拼音约束的搜索（服务用逐键增量的 `Lattice`；整段束搜索 `Generator` 供评估对比） |
 | `server/aipinyin_server.py` | 服务：协议、缓存、截止时间、空闲释放、预热、日志 |
+| `server/dialogue.py` | 可选：找出屏幕上的 OpenCode 会话和它的上一条回复 |
 | `tools/show_log.py` | 查看决策日志和汇总 |
 | `rime/aipinyin.lua`、`rime/aipinyin_client.c`、`rime/aipinyin.yaml` | Rime 一侧 |
 | `rime/third_party/lua5.4/` | Lua 5.4.8 头文件（lua.org，sha256 已校验，MIT） |
@@ -266,6 +256,7 @@ ai/.venv/bin/python ai/tests/test_dialogue.py
 .venv/bin/python tests/test_usage_eval.py                 # 日志归因、回放、个性化纠错与空闲模拟（16 项，无需 GPU）
 eval/setup_rime.sh                                         # 准备干净的测试用 Rime 目录
 .venv/bin/python tests/test_attribution.py                # 已准备测试目录；真实 librime + 仿真评分器，无需 GPU
+/usr/bin/python3 tests/test_dialogue.py --model            # 结合对话的联想：假桌面、临时数据库 + 真实 librime 和模型（4 项；不加 --model 则无需 GPU）
 .venv/bin/python eval/e2e_eval.py /run/user/$(id -u)/aipinyin.sock   # 真实 librime+Lua+服务，含错字集
 /usr/bin/python3 tests/live_fcitx_test.py                  # 通过正在运行的 fcitx5，读屏幕候选框（7 个场景，含错字、联想）
 ```

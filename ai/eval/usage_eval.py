@@ -4,6 +4,7 @@ import argparse
 import gzip
 import json
 import os
+import re
 import statistics
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -75,13 +76,17 @@ def overview(rows, samples, predictions, attribution):
     print(f"打分非缓存中位/P95/P99：{latencies(decisions)}；晚回复 {sum(r.get('used') is False for r in decisions)}；"
           f"缓存命中 {sum(r.get('cache') is True for r in decisions)}")
     print(f"联想中位/P95/P99：{latencies(forecasts)}；晚回复 {sum(r.get('used') is False for r in forecasts)}")
-    statuses = {'matched', 'no_commit', 'no_message', 'draft_mismatch', 'unavailable', 'terminal',
-                'no_focus', 'unsupported_field', 'no_caret', 'no_body', 'changed_focus', 'read_error',
-                'read_timeout', 'channel_busy'}
-    reasons = Counter(r['dialogue_status'] if r['dialogue_status'] in statuses else '其他'
-                      for r in forecasts if 'dialogue_status' in r)
+    reasons = Counter(r["dialogue_status"] if re.fullmatch("[a-z_]{1,20}", str(r["dialogue_status"])) else "其他"
+                      for r in forecasts if "dialogue_status" in r)
     if reasons:
-        print('对话上下文：', dict(reasons))
+        print("对话上下文：", dict(reasons))
+    guesses = defaultdict(list)
+    for r in commits:
+        if isinstance(r.get("predicted"), dict):
+            guesses["结合对话" if r["predicted"].get("dialogue") else "普通"].append(r["predicted"].get("place"))
+    for kind, places in guesses.items():
+        print(f"下一个词（选中或自己打出）在{kind}联想里：第 1 个 {fraction(places.count(0), len(places))}，"
+              f"前 3 个 {fraction(sum(p in (0, 1, 2) for p in places), len(places))}")
     skipped = Counter(r.get("reason") if r.get("reason") in ("late", "model loading") else "其他"
                       for r in by_event["skipped"])
     print(f"跳过原因：{dict(skipped)}")

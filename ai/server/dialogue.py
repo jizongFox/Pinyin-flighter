@@ -1,230 +1,147 @@
-"""Read one focused chat on demand. Runs under system Python for AT-SPI bindings."""
+"""Which OpenCode conversation is on screen, and how did its last reply end? Runs under system Python (PyGObject).
+
+The server asks while a word is being typed; nothing happens between questions. Everything read is local
+and opened read-only: OpenCode's database and, for Orca, its open tabs. Unless it is certain which
+conversation the active window shows, the answer is only a reason.
+"""
 
 import json
-from collections import deque
-from pathlib import Path
+import os
+import select
 import socket
+import sqlite3
 import sys
-import time
+from contextlib import closing
+from pathlib import Path
 
-import gi
+from gi.repository import Gio, GLib
 
-gi.require_version('Atspi', '2.0')
-from gi.repository import Atspi, GLib
-
-Role, State = Atspi.Role, Atspi.StateType
-INCOMING = ('assistant', 'chatgpt', 'assistant message', 'incoming message', '对方', '收到的消息', '助手')
-HISTORY = ('chat history', 'messages', '聊天记录', '消息列表', '聊天消息')
-
-
-def message_body(node):
-    # Walk backwards inside a single labelled reply, bounded even on large pages.
-    pending = [node]
-    parts = []
-    remaining = 64
-    for _ in range(16):
-        if not pending or remaining <= 0:
-            break
-        current = pending.pop()
-        role = current.get_role()
-        if role in (Role.BUTTON, Role.TOOL_BAR, Role.HEADING):
-            continue
-        if role == Role.PASSWORD_TEXT or current.get_state_set().contains(State.EDITABLE):
-            return ''
-        if current != node and role not in (Role.TEXT, Role.PARAGRAPH, Role.STATIC, Role.LABEL, Role.SECTION, Role.PANEL):
-            break
-        size = current.get_child_count()
-        if size:
-            # Never fall through to an earlier paragraph when the tail is truncated.
-            if size > 6:
-                pending.clear()
-            pending.extend(current.get_child_at_index(i) for i in range(max(0, size - 6), size))
-        elif current.is_text():
-            end = current.get_character_count()
-            text = Atspi.Text.get_text(current, max(0, end - remaining), end).strip()
-            if text:
-                parts.append(text)
-                remaining -= len(text) + 1
-    return ' '.join(reversed(parts))[-64:]
+OPENCODE = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'opencode/opencode.db'
+ORCA = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'orca'
+TITLE = 'OC | '  # how OpenCode starts the title of its terminal
+REPLY_CHARS = 150  # more did not predict better
 
 
-def focused(editor):
-    editor.clear_cache()
-    state = editor.get_state_set()
-    return (editor.get_role() in (Role.TEXT, Role.ENTRY) and state.contains(State.FOCUSED)
-            and state.contains(State.EDITABLE) and editor.is_text() and not Atspi.Text.get_n_selections(editor))
+def read_only(path):
+    return closing(sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=0.05))
 
 
-def last_message(editor):
-    # Stay inside the nearest conversation, never search other windows or tabs.
-    branch = editor
-    for _ in range(6):
-        if branch.get_role() in (Role.DOCUMENT_WEB, Role.FRAME, Role.DIALOG, Role.APPLICATION):
-            break
-        parent = branch.get_parent()
-        if not parent:
-            break
-        index = branch.get_index_in_parent()
-        if index > 0:
-            node = parent.get_child_at_index(index - 1)
-            node.clear_cache()
-            role = node.get_role()
-            if role == Role.LOG or (role in (Role.LIST, Role.LIST_BOX) and node.get_name().casefold() in HISTORY):
-                n = node.get_child_count()
-                if n == 0:
-                    return None
-                node = node.get_child_at_index(n - 1)
-            elif role not in (Role.ARTICLE, Role.TEXT, Role.PARAGRAPH, Role.LABEL, Role.LIST_ITEM):
-                branch = parent
-                continue
-            label = node.get_name().casefold().rstrip(':： ')
-            if label not in INCOMING and not label.startswith(('chatgpt said', 'chatgpt 说')):
-                return None
-            return node
-        branch = parent
+def by_title(db, window_title):
+    """The conversation named in a terminal's title, or None if none or several have that name.
+    The terminal may add " — <command>"."""
+    name = window_title.removeprefix(TITLE)
+    for title in filter(None, (name, name.rpartition(' — ')[0])):
+        # OpenCode cuts long titles and ends them with an ellipsis.
+        start = title[:-1] if title.endswith('…') else None
+        found = db.execute('select id from session_v2 where parent_id is null and (title = ? or substr(title, 1, ?) = ?) limit 2',
+                           (title, len(title) - 1, start)).fetchall()
+        if found:
+            return found[0][0] if len(found) == 1 else None
 
 
-def read_context(editor):
-    if not editor:
-        return 'no_focus'
-    if editor.get_role() == Role.TERMINAL:
-        return 'terminal'
-    if not focused(editor):
-        return 'unsupported_field'
-    message = last_message(editor)
-    if not message:
-        return 'no_message'
-    pos = editor.get_caret_offset()
-    if pos < 0:
-        return 'no_caret'
-    peer = message_body(message)
-    if not peer:
-        return 'no_body'
-    draft = Atspi.Text.get_text(editor, max(0, pos - 32), pos) if pos else ''
-    if peer and focused(editor) and editor.get_caret_offset() == pos and last_message(editor) == message:
-        return peer, draft
-    return 'changed_focus'
+def in_orca(orca):
+    """The OpenCode conversation in Orca's active tab, or None if the tab shows something else."""
+    with read_only(orca / 'profiles/local-default/profile-state.db') as db:
+        def stored(*key):
+            row = db.execute("select payload from profile_state_document_parts where domain = 'workspaceSession' and part_key = ?",
+                             (json.dumps(key, ensure_ascii=False, separators=(',', ':')),)).fetchone()
+            return json.loads(row[0]) if row else None
+
+        place = stored('activeWorktreeId')
+        group = stored('activeGroupIdByWorktree', place)
+        active = next((g['activeTabId'] for g in stored('tabGroups', place) or () if g['id'] == group), None)
+        tab = next((t for t in stored('unifiedTabs', place) or () if t['id'] == active), {})
+    if tab.get('contentType') != 'agent-session' or tab.get('agentSessionAgent') != 'opencode':
+        return None
+    with read_only(orca / 'agent-session-domain.db') as db:
+        row = db.execute('select adopted_native_id from agent_session_records where session_id = ?', (tab['entityId'],)).fetchone()
+    return row[0] if row else None
 
 
-def snapshot(editor):
-    result = read_context(editor)
-    return result if isinstance(result, tuple) else None
+def last_reply(db, conversation):
+    """(end of the last text the assistant wrote, when the user last sent a message)"""
+    reply = db.execute("""select json_extract(p.data, '$.text') from session_message m join session_part p on p.message_id = m.id
+                          where m.session_id = ? and m.type = 'assistant' and p.type = 'text'
+                            and trim(json_extract(p.data, '$.text'), char(9, 10, 13, 32)) != ''
+                          order by m.seq desc, p.ordinal desc limit 1""", (conversation,)).fetchone()
+    sent = db.execute("select time_created from session_message where session_id = ? and type = 'user' order by seq desc limit 1",
+                      (conversation,)).fetchone()
+    return ' '.join(reply[0].split())[-REPLY_CHARS:] if reply else '', sent[0] / 1000 if sent else 0
+
+
+class Desktop:
+    """The active window, asked over the accessibility bus. Not through libatspi: it has no reliable
+    timeout, and an application that does not answer must not block the next question."""
+
+    ACCESSIBLE = 'org.a11y.atspi.Accessible'
+    ROOT = '/org/a11y/atspi/accessible/root'
+    ACTIVE = 1 << 1  # ATSPI_STATE_ACTIVE
+
+    def __init__(self):
+        self.bus, self.processes = None, {}
+
+    def call(self, name, path, interface, method, args=None):
+        return self.bus.call_sync(name, path, interface, method, args, None, Gio.DBusCallFlags.NONE, 50, None).unpack()[0]
+
+    def connect(self):
+        address = Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+            'org.a11y.Bus', '/org/a11y/bus', 'org.a11y.Bus', 'GetAddress', None, None, Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+        flags = Gio.DBusConnectionFlags
+        self.bus = Gio.DBusConnection.new_for_address_sync(address, flags.AUTHENTICATION_CLIENT | flags.MESSAGE_BUS_CONNECTION)
+        self.processes.clear()
+
+    def process(self, app):
+        if app not in self.processes:
+            pid = self.call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                            'GetConnectionUnixProcessID', GLib.Variant('(s)', (app,)))
+            self.processes[app] = Path(f'/proc/{pid}/comm').read_text().strip()
+        return self.processes[app]
+
+    def active_window(self):
+        """(process name, title), or None."""
+        if self.bus is None or self.bus.is_closed():
+            self.connect()
+        for app, root in self.call('org.a11y.atspi.Registry', self.ROOT, self.ACCESSIBLE, 'GetChildren'):
+            try:
+                process = self.process(app)
+                if process == 'gnome-shell':  # many panels, never the window being typed in
+                    continue
+                for owner, window in self.call(app, root, self.ACCESSIBLE, 'GetChildren'):
+                    if self.call(owner, window, self.ACCESSIBLE, 'GetState')[0] & self.ACTIVE:
+                        return process, self.call(owner, window, 'org.freedesktop.DBus.Properties', 'Get',
+                                                  GLib.Variant('(ss)', (self.ACCESSIBLE, 'Name')))
+            except (GLib.Error, OSError):
+                continue  # gone, or did not answer in time
+
+
+def look(desktop):
+    try:
+        window = desktop.active_window()
+        if window is None:
+            return {'status': 'no_window'}
+        process, title = window
+        if not title.startswith(TITLE) and process != 'orca-ide':
+            return {'status': 'other_window'}
+        with read_only(OPENCODE) as db:
+            conversation = by_title(db, title) if title.startswith(TITLE) else in_orca(ORCA)
+            if conversation is None:
+                return {'status': 'unclear'}
+            reply, sent = last_reply(db, conversation)
+        if not reply:
+            return {'status': 'no_reply'}
+        return {'status': 'ready', 'conversation': conversation, 'reply': reply, 'sent': sent}
+    except (GLib.Error, OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        return {'status': 'read_error'}
 
 
 def main():
     sock = socket.socket(fileno=int(sys.argv[1]))
-    allowed = set(sys.argv[2:])
-    all_apps = '*' in allowed
-    editor = None
-    cached = None
-    loop = GLib.MainLoop()
-    Atspi.init()
-    Atspi.set_timeout(30, 100)
-
-    def permitted(node):
-        return all_apps or Path('/proc', str(node.get_process_id()), 'comm').read_text().strip() in allowed
-
-    def current_focus():
-        desktop = Atspi.get_desktop(0)
-        for i in range(desktop.get_child_count()):
-            try:
-                app = desktop.get_child_at_index(i)
-                if not app or not permitted(app):
-                    continue
-                for j in range(app.get_child_count()):
-                    window = app.get_child_at_index(j)
-                    if not window.get_state_set().contains(State.ACTIVE):
-                        continue
-                    pending = deque([window])
-                    for _ in range(256):
-                        if not pending:
-                            break
-                        node = pending.popleft()
-                        if node.get_role() != Role.TERMINAL and focused(node):
-                            return node
-                        if node.get_role() not in (Role.TERMINAL, Role.PASSWORD_TEXT):
-                            pending.extend(node.get_child_at_index(k)
-                                           for k in range(min(32, node.get_child_count())))
-            except (GLib.Error, OSError, AttributeError):
-                pass
-
-    def prepare(node):
-        nonlocal cached
-        # Prime the accessibility bridge without fetching the conversation text.
-        try:
-            if node == editor and focused(node):
-                caret = node.get_caret_offset()
-                node.get_index_in_parent()
-                cached = node, caret, time.monotonic(), read_context(node)
-        except (GLib.Error, AttributeError):
-            pass
-        return False
-
-    def changed(event, *_):
-        try:
-            if editor and event.source.get_process_id() == editor.get_process_id():
-                GLib.idle_add(prepare, editor)
-        except (GLib.Error, AttributeError):
-            pass
-
-    def focus(event, *_):
-        nonlocal editor
-        nonlocal cached
-        if event.type == 'object:text-caret-moved':
-            if event.source == editor:
-                GLib.idle_add(prepare, editor)
-                return
-            try:
-                if permitted(event.source) and focused(event.source):
-                    editor = event.source
-            except (GLib.Error, OSError, AttributeError):
-                pass
-            return
-        if not event.detail1 and event.source != editor:
-            return
-        editor = None
-        if event.detail1:
-            try:
-                if permitted(event.source):
-                    editor = event.source
-                    cached = None
-                    GLib.idle_add(prepare, editor)
-            except (GLib.Error, OSError, AttributeError):
-                pass
-
-    def request(_fd, condition):
-        nonlocal editor
-        if condition & GLib.IO_HUP:
-            loop.quit()
-            return False
-        token = sock.recv(32)
-        if not token:
-            loop.quit()
-            return False
-        try:
-            if cached and cached[0] == editor and time.monotonic() - cached[2] < 1:
-                result = cached[3] if focused(editor) and editor.get_caret_offset() == cached[1] else 'changed_focus'
-            else:
-                result = read_context(editor)
-            if result in ('no_focus', 'unsupported_field', 'terminal', 'no_caret'):
-                editor = current_focus()
-                result = read_context(editor)
-        except (GLib.Error, AttributeError, ValueError, TypeError):
-            result = 'read_error'
-        sock.send(token + b' ' + json.dumps(result, ensure_ascii=False).encode())
-        return True
-
-    listener = Atspi.EventListener.new(focus)
-    listener.register('object:state-changed:focused')
-    listener.register('object:text-caret-moved')
-    text_listener = Atspi.EventListener.new(changed)
-    text_listener.register('object:text-changed')
-    initial = current_focus()
-    if editor is None and initial is not None:
-        editor = initial
-        GLib.idle_add(prepare, editor)
-    GLib.io_add_watch(sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, request)
-    loop.run()
+    desktop = Desktop()
+    while question := sock.recv(32):
+        while question and select.select([sock], [], [], 0)[0]:
+            question = sock.recv(32)  # only the newest question matters
+        if question:
+            sock.send(json.dumps({'question': int(question), **look(desktop)}, ensure_ascii=False).encode())
 
 
 if __name__ == '__main__':

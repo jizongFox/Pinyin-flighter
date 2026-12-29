@@ -1,4 +1,4 @@
-"""Real librime/Lua attribution tests using an isolated socket and deterministic scores."""
+"""Real librime/Lua attribution tests using an isolated socket and deterministic scores; use of the dialogue."""
 
 import argparse
 import asyncio
@@ -6,9 +6,11 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 AI = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(AI / "server"))
@@ -23,6 +25,63 @@ class Scores:
     @staticmethod
     def ranked(_ctx, cands, ranks, _beta, _penalties):
         return sorted(range(len(cands)), key=lambda i: ranks[i]), [-2.0] * len(cands)
+
+
+class DialogueTest(unittest.TestCase):
+    """What the server does with the reader's answers. The reader itself: test_dialogue.py."""
+
+    def setUp(self):
+        self.answer, self.prompts, self.rows = {"status": "other_window"}, [], []
+
+        def predict(ctx, *, deadline):
+            self.prompts.append(ctx)
+            self.service.scorer.prefixes[ctx] = True
+            if "出错" in ctx:
+                raise RuntimeError(ctx)
+            return ["亮度", "曝光"] if "照片" in ctx else ["方向", "位置"]
+
+        self.service = Service(None, 3, 32, 1800, True)
+        self.service.scorer = SimpleNamespace(prefixes={}, generator=SimpleNamespace(predict=predict))
+        self.service.dialogue = SimpleNamespace(ask=lambda: None, current=lambda: self.answer)
+        self.service.record = lambda event, **fields: self.rows.append({"event": event, **fields})
+
+    def say(self, text, history):
+        """Commit text and ask for predictions, as the client does. -> what the model was given"""
+        self.service.commit(f"AIPC\tkeys\t{text}")
+        self.reply = self.service.request(f"AIPP\t9999999999999\t{history}")
+        return self.prompts[-1]
+
+    def test_only_words_typed_into_this_conversation_since_the_last_message(self):
+        photo = dict(status="ready", conversation="ses_1", reply="照片太暗", sent=0)
+        self.assertEqual(self.say("好的", "好的"), "好的")
+        self.answer = photo
+        self.assertEqual(self.say("我想", "好的我想"), "对方：照片太暗 我：我想")
+        self.assertEqual(self.reply, "亮度\t曝光")
+        self.answer = {"status": "other_window"}
+        self.assertEqual(self.say("收到", "好的我想收到"), "好的我想收到")
+        self.answer = photo
+        self.assertEqual(self.say("调一下", "好的我想收到调一下"), "对方：照片太暗 我：我想调一下")
+        self.answer = dict(photo, sent=time.time())  # the message went out
+        self.assertEqual(self.say("再", "收到调一下再"), "对方：照片太暗 我：再")
+        self.answer = {"status": "pending"}
+        self.assertEqual(self.say("看", "调一下再看"), "调一下再看")
+        self.answer = photo
+        self.service.request("AIPP\t9999999999999\t调一下再看看")  # overtook its commit
+        self.assertEqual(self.prompts[-1], "调一下再看看")
+        self.assertEqual([r["dialogue_status"] for r in self.rows if r["event"] == "prediction"],
+                         ["other_window", "matched", "other_window", "matched", "matched", "pending", "no_draft"])
+
+    def test_the_reply_is_neither_logged_nor_kept(self):
+        self.answer = dict(status="ready", conversation="ses_1", reply="照片太暗", sent=0)
+        self.say("我想", "我想")
+        prediction = self.rows[-1]
+        self.assertEqual((prediction["ctx"], prediction["cands"], prediction["conversation"]), (len("对方：照片太暗 我：我想"), [2, 2], "ses_1"))
+        self.say("曝光过度", "我想曝光过度")
+        self.assertEqual(self.rows[-2]["predicted"], {"place": 1, "dialogue": True})
+        self.say("出错", "曝光过度出错")
+        self.assertEqual((self.reply, self.rows[-1]["event"]), ("ERR prediction", "error"))
+        self.assertNotIn("照片", str(self.rows))
+        self.assertFalse(self.service.scorer.prefixes)
 
 
 class AttributionTest(unittest.IsolatedAsyncioTestCase):
@@ -69,40 +128,6 @@ class AttributionTest(unittest.IsolatedAsyncioTestCase):
 
     def events(self, event):
         return [r for _, r in self.rows if r["event"] == event]
-
-    async def test_focused_dialogue_requires_matching_draft(self):
-        calls = []
-
-        class Predictor:
-            @staticmethod
-            def predict(ctx, *, deadline):
-                calls.append(ctx)
-                return ['亮度', '曝光'] if '照片' in ctx else ['方向', '位置']
-
-        self.service.scorer.generator = Predictor()
-        config = self.rime / 'aipinyin.yaml'
-        config.write_text(config.read_text().replace('predict: false', 'predict: true'))
-        from unittest.mock import Mock
-        self.service.dialogue = Mock()
-        self.service.dialogue.begin.return_value = b'test'
-        self.service.dialogue.finish.return_value = (('照片太暗', '我想调'), 'matched')
-        out = await self.enter('我想调\tyixia {space} {Escape} yixia {space} {Escape} yixia {space}\n')
-        self.assertIn('commit=一下\tcands=亮度|', out)
-        self.assertIn('对方：照片太暗 我：我想调一下', calls)
-        self.assertNotIn('照片', str(self.rows))
-        self.assertEqual(self.events('prediction')[0]['cands'], [2, 2])
-
-        def fail(ctx, *, deadline):
-            self.service.scorer.prefixes[ctx] = True
-            raise RuntimeError(ctx)
-
-        self.service.scorer.generator.predict = fail
-        self.service.dialogue_snapshot = (('照片', '测试'), 'matched')
-        self.service.last_commit = (__import__('time').monotonic(), '测试')
-        self.service.commit('AIPC\tceshi\t测试')
-        self.assertEqual(self.service.request('AIPP\t9999999999999\t测试'), 'ERR prediction')
-        self.assertNotIn('照片', str(self.rows))
-        self.assertFalse(self.service.scorer.prefixes)
 
     async def test_weak_correction_threshold(self):
         class CorrectionScores:
